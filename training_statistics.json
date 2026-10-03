@@ -1,0 +1,8 @@
+{
+  "rows_loaded": 2830743,
+  "rows_after_nan_inf_cleaning": 1986970,
+  "rows_after_impossible_value_filter": 1986915,
+  "rows_after_min_class_size": 1986904,
+  "rows_train": 1589523,
+  "rows_test": 397381
+}

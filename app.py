@@ -1,0 +1,1562 @@
+"""Flask dashboard, authentication APIs, and IDPS orchestration entry point.
+
+This is the final corrected app.py that:
+  - Uses user_id consistently from auth_store.resolve_session().
+  - Registers protected endpoints per authenticated user.
+  - Gates packet processing on registered protected endpoints BEFORE detection.
+  - Treats legitimate responses to locally-initiated flows as NORMAL.
+  - Filters all dashboard data by the logged-in user's protected IPs.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import logging.handlers
+import os
+import sys
+import threading
+import time
+from enum import Enum
+from functools import wraps
+from types import SimpleNamespace
+
+from flask import Flask, g, jsonify, render_template, request, session
+from dotenv import find_dotenv, load_dotenv
+
+from auth_service import AuthStore, validate_email
+from email_verification import (
+    send_resend_verification_email,
+    send_verification_email,
+    verification_email_configured,
+)
+from dashboard_state import (
+    get_dashboard_snapshot,
+    get_firewall_blocks,
+    get_live_traffic,
+    get_risk_history,
+    record_block,
+    record_detection,
+    record_incident as record_dashboard_incident,
+    record_live_traffic,
+    record_policy,
+    record_risk_entry,
+)
+from event_bus import event_bus
+from incident_manager import incident_manager
+from notification_service import IncidentEmailNotifier
+from sniffer import PacketSniffer
+from interface_selection import select_interface
+from network_identity import get_interfaces, get_local_ips, is_local_ip
+from runtime_config import load_config
+from runtime_observer_api import create_runtime_observer_blueprint
+from settings_api import create_settings_blueprint
+from capture_session_api import create_capture_session_blueprint
+
+import detect
+import risk_engine
+from policy_engine import PolicyActionType, policy_engine
+from firewall import execute
+from asset_inventory import asset_inventory
+from protected_endpoint_registry import ProtectedEndpointRegistry
+from connection_tracker import connection_tracker
+import capture_session
+from capture_attribution import CaptureAttributor
+
+logger = logging.getLogger(__name__)
+
+load_dotenv(find_dotenv(usecwd=True))
+auth_store = AuthStore(os.getenv("IDPS_AUTH_DB", "data/idps.db"))
+incident_email_notifier = IncidentEmailNotifier(auth_store)
+
+
+def create_app() -> Flask:
+    application = Flask(__name__)
+
+    secret = os.getenv("IDPS_FLASK_SECRET", "").strip()
+    if not secret:
+        import secrets as _secrets
+        secret = _secrets.token_hex(32)
+        logger.warning(
+            "IDPS_FLASK_SECRET is not set or blank; generated a random session secret for this process. "
+            "Sessions will not persist across restarts."
+        )
+
+    application.config["SECRET_KEY"] = secret
+    application.config["SESSION_COOKIE_HTTPONLY"] = True
+    application.config["SESSION_COOKIE_SECURE"] = os.getenv(
+        "IDPS_COOKIE_SECURE", "false"
+    ).lower() == "true"
+    application.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+    return application
+
+
+app = create_app()
+
+
+@app.errorhandler(500)
+def handle_unexpected_error(exc):
+    app.logger.exception("Unhandled exception on %s %s", request.method, request.path)
+    return jsonify(error="internal server error"), 500
+
+
+def json_body(payload) -> dict:
+    if request.get_json(silent=True):
+        return payload if isinstance(payload, dict) else {}
+    return {}
+
+
+def auth_user(session_token):
+    if not session_token:
+        return None
+    import app as app_module
+    return app_module.auth_store.resolve_session(session_token)
+
+
+def current_user_protected_ips():
+    return [
+        row["local_ip"]
+        for row in auth_store.list_endpoints(g.current_user["user_id"])
+    ]
+
+
+def incident_visible_to_user(incident: dict, protected_ips, user_id) -> bool:
+    owner_user_id = incident.get("owner_user_id")
+    if owner_user_id is not None:
+        return str(owner_user_id) == str(user_id)
+    return (
+        incident.get("protected_ip") in protected_ips
+        or incident.get("destination_ip") in protected_ips
+        or incident.get("source_ip") in protected_ips
+    )
+
+
+def require_auth(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        user = auth_user(session.get("session_token"))
+        if user is None:
+            return jsonify(error="authentication required"), 401
+        g.current_user = user
+        return view(*args, **kwargs)
+    return wrapper
+
+
+@app.post("/api/auth/register")
+def api_register():
+    payload = json_body(request.get_json(silent=True))
+    if not verification_email_configured():
+        app.logger.error("Registration attempted but SMTP is not configured.")
+        return jsonify(
+            error="Email verification is not available right now. Please try again later."
+        ), 503
+
+    try:
+        email = validate_email(payload.get("email"))
+        user_id, verification_token = auth_store.register_user(
+            payload.get("email"),
+            payload.get("password"),
+        )
+    except (TypeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+    delivered = send_verification_email(email, verification_token)
+    if not delivered:
+        auth_store.delete_unverified_user(user_id)
+        app.logger.error("Verification email delivery failed; account rolled back.")
+        return jsonify(
+            error="Failed to send the verification email. Please try registering again."
+        ), 502
+
+    return jsonify(
+        user_id=user_id,
+        email=email,
+        message="Verification code sent to your email address.",
+    ), 201
+
+
+@app.post("/api/auth/resend-verification")
+def api_resend_verification():
+    payload = json_body(request.get_json(silent=True))
+    try:
+        email = validate_email(payload.get("email"))
+    except (TypeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+    if not verification_email_configured():
+        return jsonify(
+            error="Email verification is not available right now. Please try again later."
+        ), 503
+
+    try:
+        result = auth_store.resend_verification(email)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 429
+
+    if result is not None:
+        user_id, verification_token = result
+        delivered = send_resend_verification_email(email, verification_token)
+        if not delivered:
+            app.logger.error("Resend verification email delivery failed for user_id=%s", user_id)
+            return jsonify(
+                error="Failed to send the verification email. Please try again later."
+            ), 502
+
+    return jsonify(
+        message="If an unverified account exists for that email, a new code has been sent."
+    ), 200
+
+
+@app.post("/api/auth/verify-email")
+def api_verify_email():
+    payload = json_body(request.get_json(silent=True))
+    token = str(payload.get("token", ""))
+    if not token:
+        return jsonify(error="verification token required"), 400
+    try:
+        success = auth_store.verify_email(token)
+    except Exception:
+        success = False
+    if not success:
+        return jsonify(error="invalid or expired verification token"), 400
+    return jsonify(verified=True)
+
+
+@app.post("/api/auth/login")
+def api_login():
+    payload = json_body(request.get_json(silent=True))
+    try:
+        token = auth_store.authenticate(
+            payload.get("email", ""), payload.get("password", "")
+        )
+    except (TypeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+    if token is None:
+        return jsonify(error="invalid credentials or email not verified"), 403
+    session.clear()
+    session["session_token"] = token
+    return jsonify(authenticated=True)
+
+
+@app.post("/api/auth/logout")
+def api_logout():
+    token = session.pop("session_token", None)
+    if token:
+        auth_store.logout(token)
+    session.clear()
+    return jsonify(authenticated=False)
+
+
+@app.get("/api/auth/me")
+def api_me():
+    user = auth_user(session.get("session_token"))
+    if user is None:
+        return jsonify(error="authentication required"), 401
+    return jsonify(
+        id=user["user_id"],
+        email=user["email"],
+        email_verified=bool(user.get("email_verified", False)),
+    )
+
+
+@app.get("/")
+def dashboard():
+    try:
+        return render_template(
+            "index.html",
+            total_packets=0,
+            total_attacks=0,
+            normal_traffic_pct=100.0,
+            active_blocks=[],
+            active_incidents=[],
+        )
+    except Exception as exc:
+        app.logger.error("Failed to render dashboard shell: %s", exc)
+        return f"Dashboard unavailable: {exc}", 503
+
+
+@app.get("/api/snapshot")
+@require_auth
+def api_snapshot():
+    try:
+        protected_ips = current_user_protected_ips()
+        user_id = g.current_user["user_id"]
+        snapshot = get_dashboard_snapshot(protected_ips=protected_ips)
+        snapshot["active_incidents"] = [
+            incident
+            for incident in incident_manager.list_active()
+            if incident_visible_to_user(incident, protected_ips, user_id)
+        ]
+        return jsonify(snapshot)
+    except Exception:
+        app.logger.exception("Failed to build snapshot")
+        return jsonify(error="snapshot unavailable"), 503
+
+
+@app.get("/api/traffic/live")
+@require_auth
+def api_live_traffic():
+    try:
+        limit = int(request.args.get("limit", 200))
+    except ValueError:
+        return jsonify(error="limit must be an integer"), 400
+    if limit <= 0 or limit > 500:
+        return jsonify(error="limit must be between 0 and 500"), 400
+
+    try:
+        protected_ips = current_user_protected_ips()
+        return jsonify(traffic=get_live_traffic(limit, protected_ips=protected_ips))
+    except Exception:
+        app.logger.exception("Failed to build live traffic feed")
+        return jsonify(error="live traffic unavailable"), 503
+
+
+@app.get("/api/incidents")
+@require_auth
+def api_incidents():
+    try:
+        protected_ips = current_user_protected_ips()
+        user_id = g.current_user["user_id"]
+        incidents = [
+            incident
+            for incident in incident_manager.list_active()
+            if incident_visible_to_user(incident, protected_ips, user_id)
+        ]
+        return jsonify(incidents=incidents)
+    except Exception:
+        app.logger.exception("Failed to list incidents")
+        return jsonify(error="incidents unavailable"), 503
+
+
+def usable_interface_addresses():
+    """Current usable IPv4 addresses per non-loopback interface (read live)."""
+    usable = []
+    for iface in get_interfaces():
+        if iface.loopback:
+            continue
+        for address in iface.addresses:
+            try:
+                parsed = ipaddress.ip_address(address)
+            except ValueError:
+                continue
+            if parsed.version != 4:
+                continue
+            if parsed.is_link_local:
+                continue
+            usable.append({
+                "name": iface.name,
+                "type": iface.kind or "unknown",
+                "ipv4": address,
+                "usable": True,
+                "description": iface.description or "",
+            })
+    return usable
+
+
+_endpoint_stale_state: dict = {}
+
+
+def annotate_endpoints_with_current_addresses(endpoints):
+    """Add live address state to endpoint rows WITHOUT modifying stored data.
+
+    Adds ``current_ips`` (IPv4 addresses the endpoint's bound interface has
+    right now), ``interface_present`` and ``ip_stale`` (stored local_ip is no
+    longer assigned to that interface).  When an interface has several
+    addresses no single one is chosen.
+    """
+    try:
+        by_name: dict = {}
+        for entry in usable_interface_addresses():
+            by_name.setdefault(entry["name"], []).append(entry["ipv4"])
+    except Exception:
+        logger.exception("endpoint.reconcile.interface_detection_failed")
+        return [
+            dict(row, current_ips=None, interface_present=None, ip_stale=None)
+            for row in endpoints
+        ]
+
+    annotated = []
+    for endpoint in endpoints:
+        row = dict(endpoint)
+        name = row.get("interface_name")
+        if name:
+            ips = by_name.get(name)
+            row["interface_present"] = ips is not None
+            row["interface_missing"] = ips is None
+            row["current_ips"] = ips or []
+            row["ip_stale"] = bool(ips) and row.get("local_ip") not in ips
+        else:
+            row["interface_present"] = None
+            row["interface_missing"] = None
+            row["current_ips"] = None
+            row["ip_stale"] = None
+
+        state = (row.get("local_ip"), tuple(row["current_ips"] or ()), row["ip_stale"], row["interface_missing"])
+        if _endpoint_stale_state.get(row.get("id")) != state:
+            _endpoint_stale_state[row.get("id")] = state
+            if row["interface_missing"]:
+                logger.warning(
+                    "endpoint.reconcile.interface_missing endpoint_id=%s interface=%s stored_ip=%s "
+                    "(registered interface has no usable address on this machine; re-register the "
+                    "endpoint against a detected interface -- no substitute is chosen automatically)",
+                    row.get("id"), name, row.get("local_ip"),
+                )
+            elif row["ip_stale"]:
+                logger.warning(
+                    "endpoint.reconcile.stale endpoint_id=%s interface=%s stored_ip=%s current_ips=%s "
+                    "(stored endpoint IP is no longer assigned to its interface)",
+                    row.get("id"), name, row.get("local_ip"), row["current_ips"],
+                )
+            else:
+                logger.info(
+                    "endpoint.reconcile.state endpoint_id=%s interface=%s stored_ip=%s current_ips=%s stale=%s",
+                    row.get("id"), name, row.get("local_ip"), row["current_ips"], row["ip_stale"],
+                )
+        annotated.append(row)
+    return annotated
+
+
+@app.get("/api/endpoints/detect")
+@require_auth
+def api_endpoints_detect():
+    try:
+        usable = usable_interface_addresses()
+    except Exception as exc:
+        app.logger.exception("Interface detection failed")
+        return jsonify(error=f"Interface detection failed: {exc}"), 503
+
+    recommended_ip = usable[0]["ipv4"] if len(usable) == 1 else None
+    return jsonify(
+        interfaces=usable,
+        recommended_ip=recommended_ip,
+        ambiguous=(len(usable) != 1),
+    )
+
+
+@app.route("/api/endpoints", methods=["GET", "POST"])
+@require_auth
+def api_endpoints():
+    if request.method == "GET":
+        return jsonify(
+            endpoints=annotate_endpoints_with_current_addresses(
+                auth_store.list_endpoints(g.current_user["user_id"])
+            )
+        )
+
+    payload = json_body(request.get_json(silent=True))
+    device_name = str(payload.get("device_name", "")).strip()
+    local_ip = str(payload.get("local_ip", "")).strip()
+
+    if not device_name or not local_ip:
+        return jsonify(error="device_name and local_ip are required"), 400
+
+    try:
+        local_ip = str(ipaddress.ip_address(local_ip))
+    except ValueError:
+        return jsonify(error="local_ip must be a valid IPv4 or IPv6 address"), 400
+
+    if not is_local_ip(local_ip):
+        return jsonify(
+            error=(
+                "local_ip is not one of this machine's own network addresses. "
+                "A protected endpoint must be a local IP."
+            )
+        ), 400
+
+    try:
+        endpoint_id = auth_store.register_endpoint(
+            g.current_user["user_id"],
+            device_name,
+            local_ip,
+            payload.get("interface_name"),
+            payload.get("interface_type"),
+        )
+    except Exception as exc:
+        app.logger.exception("Failed to register endpoint")
+        return jsonify(error=str(exc)), 400
+
+    try:
+        asset_inventory.upsert(
+            local_ip,
+            name=device_name,
+            ip=local_ip,
+            criticality=payload.get("criticality", "MEDIUM"),
+            status="PROTECTED",
+        )
+    except Exception:
+        app.logger.exception("Failed to sync protected asset for endpoint %s", endpoint_id)
+
+    try:
+        ids_app.reconcile_after_endpoint_change()
+    except Exception:
+        app.logger.exception("Failed to reconcile IDPS runtime after endpoint registration")
+
+    return jsonify(endpoint_id=endpoint_id), 201
+
+
+@app.route("/api/endpoints/<int:endpoint_id>", methods=["PUT", "DELETE"])
+@require_auth
+def api_endpoint_detail(endpoint_id: int):
+    user_id = g.current_user["user_id"]
+
+    if request.method == "DELETE":
+        removed = auth_store.remove_endpoint(user_id, endpoint_id)
+        if not removed:
+            return jsonify(error="endpoint not found"), 404
+
+        try:
+            ids_app.reconcile_after_endpoint_change()
+        except Exception:
+            app.logger.exception("Failed to reconcile IDPS runtime after endpoint deletion")
+
+        return jsonify(deleted=True)
+
+    payload = json_body(request.get_json(silent=True))
+    interface_name = payload.get("interface_name")
+    interface_type = payload.get("interface_type")
+    device_name = payload.get("device_name")
+    status = payload.get("status")
+
+    if device_name is not None:
+        device_name = str(device_name).strip()
+        if not device_name:
+            return jsonify(error="device_name cannot be empty"), 400
+
+    updated = auth_store.update_endpoint(
+        user_id,
+        endpoint_id,
+        device_name=device_name,
+        interface_name=interface_name,
+        interface_type=interface_type,
+        status=status,
+    )
+
+    if not updated:
+        return jsonify(error="endpoint not found or no fields to update"), 404
+
+    endpoints = auth_store.list_endpoints(user_id)
+    endpoint = next((e for e in endpoints if e["id"] == endpoint_id), None)
+
+    try:
+        ids_app.reconcile_after_endpoint_change()
+    except Exception:
+        app.logger.exception("Failed to reconcile IDPS runtime after endpoint update")
+
+    return jsonify(endpoint=endpoint)
+
+
+@app.get("/api/soc/events")
+@require_auth
+def api_soc_events():
+    try:
+        limit = int(request.args.get("limit", 200))
+    except (TypeError, ValueError):
+        return jsonify(error="limit must be an integer"), 400
+    if limit <= 0 or limit > 500:
+        return jsonify(error="limit must be between 1 and 500"), 400
+    try:
+        from soc_store import soc_event_store
+        events = soc_event_store.search_for_tenant(
+            user_id=g.current_user["user_id"],
+            protected_ips=current_user_protected_ips(),
+            query=request.args.get("q", "").strip()[:100],
+            severity=request.args.get("severity") or None,
+            event_type=request.args.get("event_type") or None,
+            limit=limit,
+        )
+        return jsonify(events=events)
+    except Exception:
+        app.logger.exception("Failed to list SOC events")
+        return jsonify(error="soc events unavailable"), 503
+
+
+@app.get("/api/risk/history")
+@require_auth
+def api_risk_history():
+    try:
+        limit = int(request.args.get("limit", 200))
+    except (TypeError, ValueError):
+        limit = 200
+
+    try:
+        protected_ips = current_user_protected_ips()
+        return jsonify(risk_history=get_risk_history(limit, protected_ips=protected_ips))
+    except Exception:
+        app.logger.exception("Failed to build risk history")
+        return jsonify(error="risk history unavailable"), 503
+
+
+@app.get("/api/firewall/blocks")
+@require_auth
+def api_firewall_blocks():
+    try:
+        protected_ips = current_user_protected_ips()
+        return jsonify(blocks=get_firewall_blocks(protected_ips=protected_ips))
+    except Exception:
+        app.logger.exception("Failed to list firewall blocks")
+        return jsonify(error="firewall blocks unavailable"), 503
+
+
+@app.route("/api/preferences/notifications", methods=["GET", "PUT"])
+@require_auth
+def api_notification_preferences():
+    user_id = g.current_user["user_id"]
+    if request.method == "GET":
+        return jsonify(preferences=auth_store.get_notification_preferences(user_id))
+
+    payload = json_body(request.get_json(silent=True))
+    auth_store.update_notification_preferences(user_id, payload)
+    return jsonify(preferences=auth_store.get_notification_preferences(user_id))
+
+
+def resolve_capture_interface(config, registered_interface_names=None):
+    interfaces = get_interfaces()
+    available_names = ", ".join(iface.name for iface in interfaces) or "none detected"
+
+    effective_interface = getattr(config, "capture_interface", None)
+
+    if not effective_interface and registered_interface_names:
+        distinct = {name for name in registered_interface_names if name}
+        if len(distinct) == 1:
+            effective_interface = next(iter(distinct))
+            logger.info(
+                "No explicit capture_interface configured; using %s from registered endpoints",
+                effective_interface,
+            )
+
+    selected = select_interface(interfaces, effective_interface) if effective_interface else None
+
+    if effective_interface and selected is None:
+        raise RuntimeError(
+            f"Configured capture interface '{effective_interface}' not found or unavailable. "
+            f"Available interfaces: {available_names}."
+        )
+
+    if getattr(config, "auto_detect_interface", False):
+        if selected is None:
+            raise RuntimeError(
+                "Automatic capture-interface selection is ambiguous or unavailable "
+                f"(found zero or more than one usable adapter). Available interfaces: {available_names}. "
+                "Specify 'capture_interface' explicitly instead."
+            )
+        return selected.name
+
+    if selected is None:
+        raise RuntimeError(
+            "No capture interface configured and automatic detection is disabled. "
+            f"Available interfaces: {available_names}. Set 'capture_interface' or enable 'auto_detect_interface'."
+        )
+
+    return selected.name
+
+
+_resolve_capture_interface = resolve_capture_interface
+
+
+class RuntimeState(str, Enum):
+    STOPPED = "STOPPED"
+    STARTING = "STARTING"
+    RUNNING = "RUNNING"
+    STOPPING = "STOPPING"
+    FAILED = "FAILED"
+
+
+class AIIDPSApplication:
+    """Orchestrates capture -> detection -> incident -> risk -> policy -> enforcement."""
+
+    def __init__(
+        self,
+        config_path=None,
+        sniffer_factory=PacketSniffer,
+        endpoint_registry=None,
+    ):
+        self._state = RuntimeState.STOPPED
+        self.state_lock = threading.RLock()
+        self.metrics_lock = threading.Lock()
+
+        self.config_path = config_path or os.getenv(
+            "IDPS_RUNTIME_CONFIG", "data/runtime_config.json"
+        )
+
+        self.endpoint_registry = (
+            endpoint_registry
+            if endpoint_registry is not None
+            else ProtectedEndpointRegistry(auth_store)
+        )
+
+        self.sniffer_factory = sniffer_factory
+        self.sniffer = None
+        self.selected_interface = None
+
+        self.packets_received = 0
+        self.packets_processed = 0
+        self.packet_processing_failures = 0
+        self.detections_produced = 0
+        self.incidents_created = 0
+        self.incidents_updated = 0
+
+        self.last_packet_timestamp = None
+        self.last_processing_error_timestamp = None
+        self.last_processing_error_type = None
+        self.last_processing_error_message = None
+        self.last_packet_for_capture = None
+
+        # Decides which users' ACTIVE capture sessions a packet belongs to.
+        # Independent of the registered-IP owner lookup so a changed DHCP
+        # address cannot silently drop packets (see capture_attribution.py).
+        self.capture_attributor = CaptureAttributor(
+            scope_loader=self._capture_scope_for_user,
+            local_ips=get_local_ips,
+            selected_interface=lambda: self.selected_interface,
+        )
+
+    @property
+    def state(self):
+        with self.state_lock:
+            return self._state
+
+    @state.setter
+    def state(self, value):
+        with self.state_lock:
+            self._state = value
+
+    @property
+    def running(self):
+        with self.state_lock:
+            return (
+                self._state is RuntimeState.RUNNING
+                and bool(self.sniffer)
+                and self.sniffer.running
+            )
+
+    @property
+    def health(self):
+        with self.state_lock:
+            state = self._state.value
+            interface = self.selected_interface
+            sniffer = self.sniffer
+            sniffer_running = bool(sniffer and sniffer.running)
+
+            with self.metrics_lock:
+                metrics = {
+                    "state": state,
+                    "sniffer_running": sniffer_running,
+                    "selected_interface": interface,
+                    "packets_received": self.packets_received,
+                    "packets_processed": self.packets_processed,
+                    "packet_processing_failures": self.packet_processing_failures,
+                    "detections_produced": self.detections_produced,
+                    "incidents_created": self.incidents_created,
+                    "incidents_updated": self.incidents_updated,
+                    "last_packet_timestamp": self.last_packet_timestamp,
+                    "last_processing_error_timestamp": self.last_processing_error_timestamp,
+                    "last_processing_error_type": self.last_processing_error_type,
+                    "last_processing_error_message": self.last_processing_error_message,
+                }
+            try:
+                ai_state = detect.ai_status()
+                metrics["ai_available"] = ai_state.get("ai_available", False)
+                metrics["ai_error"] = ai_state.get("ai_error")
+                metrics["anomaly_available"] = ai_state.get("anomaly_available", False)
+                metrics["anomaly_error"] = ai_state.get("anomaly_error")
+            except Exception:
+                logger.exception("Failed to read AI model status")
+                metrics["ai_available"] = False
+                metrics["ai_error"] = "status check failed"
+
+            return metrics
+
+    def record_packet_received(self):
+        with self.metrics_lock:
+            self.packets_received += 1
+            self.last_packet_timestamp = time.time()
+
+    def record_packet_processed(self):
+        with self.metrics_lock:
+            self.packets_processed += 1
+
+    def record_processing_failure(self, exc):
+        with self.metrics_lock:
+            self.packet_processing_failures += 1
+            self.last_processing_error_timestamp = time.time()
+            self.last_processing_error_type = type(exc).__name__
+            self.last_processing_error_message = str(exc)
+
+        logger.error("Packet processing failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+
+    def record_detection(self):
+        with self.metrics_lock:
+            self.detections_produced += 1
+
+    def record_incident(self, created):
+        with self.metrics_lock:
+            if created:
+                self.incidents_created += 1
+            else:
+                self.incidents_updated += 1
+
+    def start(self):
+        with self.state_lock:
+            if self.state is RuntimeState.RUNNING:
+                return True
+            if self.state in (RuntimeState.STARTING, RuntimeState.STOPPING):
+                return False
+            self.state = RuntimeState.STARTING
+            logger.info("IDPS runtime starting...")
+            interface = None
+
+            try:
+                config = load_config(self.config_path)
+                interface = resolve_capture_interface(
+                    config, auth_store.distinct_active_interface_names()
+                )
+                logger.info("Resolved capture interface: %s", interface)
+
+                sniffer = self.sniffer_factory(interface=interface)
+
+                with self.state_lock:
+                    self.sniffer = sniffer
+                    self.selected_interface = interface
+
+                if not sniffer.start(self.process_packet):
+                    sniffer_error_type = getattr(sniffer, "last_error_type", None) or "SnifferStartFailed"
+                    sniffer_error_message = getattr(sniffer, "last_error_message", None) or "no further detail"
+                    raise RuntimeError(
+                        f"Packet sniffer failed to start on interface '{interface}': "
+                        f"{sniffer_error_type} -- {sniffer_error_message}"
+                    )
+
+            except Exception as exc:
+                with self.state_lock:
+                    sniffer = self.sniffer
+                    self.sniffer = None
+                    self.selected_interface = None
+                    self.state = RuntimeState.FAILED
+
+                if sniffer is not None:
+                    try:
+                        sniffer.stop()
+                    except Exception:
+                        logger.error("Failed to clean up sniffer after startup failure")
+
+                logger.error(
+                    "IDPS runtime startup failed: capture_interface=%s, exception_type=%s, reasons=%s",
+                    interface,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+
+                self.publish_event(
+                    "runtime.failed",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    capture_interface=interface,
+                )
+                return False
+
+            self.set_state(RuntimeState.RUNNING)
+            logger.info("IDPS is running.")
+            self.publish_event("runtime.started", interface=self.selected_interface)
+            return True
+
+    def reconcile_after_endpoint_change(self):
+        with self.state_lock:
+            state = self.state
+            current_interface = self.selected_interface
+
+            if state in (RuntimeState.STOPPED, RuntimeState.FAILED):
+                self.start()
+                return
+
+            if state is RuntimeState.RUNNING and current_interface is not None:
+                try:
+                    config = load_config(self.config_path)
+                except Exception:
+                    return
+
+                if getattr(config, "capture_interface", None):
+                    return
+
+                if not self.endpoint_registry.active_protected_ips():
+                    logger.info(
+                        "No protected endpoints remain; stopping capture on %s",
+                        current_interface,
+                    )
+                    self.stop()
+
+    def set_state(self, state):
+        with self.state_lock:
+            previous = self.state
+            self.state = state
+            if previous is not state:
+                logger.info("IDPS runtime state: %s -> %s", previous.value, state.value)
+
+    def stop(self):
+        with self.state_lock:
+            if self.state is RuntimeState.STOPPED and self.sniffer is None:
+                return
+            if self.state is RuntimeState.STOPPING:
+                return
+
+            self.state = RuntimeState.STOPPING
+            logger.info("Stopping AI-IDPS...")
+
+            sniffer = self.sniffer
+
+            try:
+                if sniffer is not None:
+                    try:
+                        sniffer.stop()
+                    except Exception:
+                        logger.error("Packet sniffer shutdown failed")
+            finally:
+                with self.state_lock:
+                    self.sniffer = None
+                    self.selected_interface = None
+                    self.state = RuntimeState.STOPPED
+
+            logger.info("Shutdown complete.")
+            self.publish_event("runtime.stopped")
+
+    @staticmethod
+    def publish_event(event_type, **payload):
+        try:
+            event_bus.publish(event_type, payload if payload else None)
+        except Exception:
+            logger.exception("Failed to publish IDPS event: %s", event_type)
+
+    @staticmethod
+    def packet_ports_and_flags(packet):
+        try:
+            from scapy.layers.inet import TCP, UDP
+            if packet.haslayer(TCP):
+                tcp = packet[TCP]
+                return int(tcp.sport), int(tcp.dport), int(tcp.flags)
+            if packet.haslayer(UDP):
+                udp = packet[UDP]
+                return int(udp.sport), int(udp.dport), None
+        except Exception:
+            pass
+        return None, None, None
+
+    @staticmethod
+    def _capture_scope_for_user(user_id):
+        ips, interfaces = set(), set()
+        for row in auth_store.list_endpoints(user_id):
+            row = dict(row)
+            if str(row.get("status") or "ACTIVE").upper() != "ACTIVE":
+                continue
+            if row.get("local_ip"):
+                ips.add(str(row["local_ip"]))
+            if row.get("interface_name"):
+                interfaces.add(str(row["interface_name"]))
+        return {"ips": ips, "interfaces": interfaces}
+
+    def capture_context(self):
+        """Live runtime facts for capture-session start logging/warnings."""
+        interface = self.selected_interface
+        try:
+            interface_ips = [e["ipv4"] for e in usable_interface_addresses() if e["name"] == interface]
+        except Exception:
+            logger.exception("capture.context.interface_ips_unavailable")
+            interface_ips = None
+        sniffer = self.sniffer
+        return {
+            "capture_interface": interface,
+            "interface_ips": interface_ips,
+            "sniffer_running": bool(sniffer and sniffer.running),
+        }
+
+    def capture_observed_packet(
+        self, packet, *, src_ip, dst_ip, src_port, dst_port, proto, tcp_flags=None, detection=None,
+    ):
+        """Persist this packet into every ACTIVE capture session it belongs to.
+
+        Called for every IP packet the sniffer delivers, BEFORE the protected-
+        endpoint gate and with or without a detection result, so a packet is
+        never dropped because a registered IP is stale or detection did not
+        run.  Returns {user_id: packet_id}.  Never raises into the pipeline.
+        """
+        try:
+            active = capture_session.active_user_ids()
+            if not active:
+                return {}
+            try:
+                length = len(packet)
+            except Exception:
+                length = None
+            results = {}
+            for attribution in self.capture_attributor.attribute(src_ip, dst_ip, active):
+                session_id = capture_session.get_active_session_id(attribution.user_id)
+                if session_id is None:
+                    continue
+                try:
+                    packet_id = capture_session.record_packet(
+                        session_id,
+                        packet,
+                        detection,
+                        src_port=src_port,
+                        dst_port=dst_port,
+                        tcp_flags=tcp_flags,
+                        src_ip=src_ip,
+                        dst_ip=dst_ip,
+                        protocol=proto,
+                        length=length,
+                        direction=attribution.direction,
+                        protected_ip=attribution.protected_ip,
+                    )
+                except Exception:
+                    logger.exception("capture.packet.record_failed session_id=%s", session_id)
+                    continue
+                if packet_id is not None:
+                    results[attribution.user_id] = packet_id
+            return results
+        except Exception:
+            logger.exception("capture.observe.failed")
+            return {}
+
+    def record_to_capture_sessions(self, detection):
+        """Backward-compatible wrapper: record the current packet with ``detection``."""
+        packet = self.last_packet_for_capture
+        if packet is None:
+            return {}
+        src_port, dst_port, tcp_flags = self.packet_ports_and_flags(packet)
+        return self.capture_observed_packet(
+            packet,
+            src_ip=getattr(detection, "src_ip", None),
+            dst_ip=getattr(detection, "dst_ip", None),
+            src_port=src_port,
+            dst_port=dst_port,
+            proto=getattr(detection, "protocol", None),
+            tcp_flags=tcp_flags,
+            detection=detection,
+        )
+
+    @staticmethod
+    def update_capture_rows(capture_ids, **fields):
+        for packet_id in (capture_ids or {}).values():
+            try:
+                capture_session.update_packet(packet_id, **fields)
+            except Exception:
+                logger.exception("capture.packet.update_failed packet_id=%s", packet_id)
+
+    @staticmethod
+    def apply_detection_to_capture(capture_ids, detection, direction, protected_ip):
+        for packet_id in (capture_ids or {}).values():
+            try:
+                capture_session.apply_detection(
+                    packet_id, detection, direction=direction, protected_ip=protected_ip
+                )
+            except Exception:
+                logger.exception("capture.packet.detection_update_failed packet_id=%s", packet_id)
+
+    @staticmethod
+    def attach_capture_correlation(capture_ids, *, incident_id=None, risk_score=None):
+        for packet_id in (capture_ids or {}).values():
+            try:
+                capture_session.attach_incident(packet_id, incident_id=incident_id, risk_score=risk_score)
+            except Exception:
+                logger.exception("capture.packet.correlation_failed packet_id=%s", packet_id)
+
+    def resolve_protected_match(self, source_ip, destination_ip):
+        registry = self.endpoint_registry
+        match_endpoint = getattr(registry, "match_endpoint", None)
+        if callable(match_endpoint):
+            return match_endpoint(source_ip, destination_ip)
+
+        protected_ip = registry.match_packet(source_ip, destination_ip)
+        if protected_ip is None:
+            return None
+
+        owner_user_id = None
+        endpoint_id = None
+        finder = getattr(auth_store, "find_endpoint_match", None)
+        if callable(finder):
+            found = finder(str(protected_ip))
+            if found:
+                endpoint_id = found.get("endpoint_id")
+                owner_user_id = found.get("user_id")
+        else:
+            owner_finder = getattr(auth_store, "find_endpoint_owner_id", None)
+            if callable(owner_finder):
+                owner_user_id = owner_finder(str(protected_ip))
+
+        return SimpleNamespace(
+            endpoint_id=endpoint_id,
+            protected_ip=str(protected_ip),
+            owner_user_id=owner_user_id,
+            side="unknown",
+        )
+
+    def record_visibility_only(
+        self, packet, *, src_ip, src_port, dst_ip, dst_port, proto,
+        protected_ip, direction, packet_size, is_legitimate_response,
+    ):
+        """Record an endpoint-touching packet that is NOT sent to detection.
+
+        Feeds Live Traffic / Network Flows.  Capture-session persistence is done
+        separately (capture_observed_packet) so it never depends on this gate.
+        Must never raise into the packet pipeline.
+        """
+        protocol_name = {6: "TCP", 17: "UDP"}.get(proto, str(proto))
+        try:
+            record_live_traffic({
+                "source_ip": src_ip,
+                "source_port": src_port,
+                "destination_ip": dst_ip,
+                "destination_port": dst_port,
+                "protocol": protocol_name,
+                "direction": direction,
+                "protected_ip": protected_ip,
+                "is_attack": False,
+                "classification": "NORMAL",
+                "severity": "NORMAL",
+                "detection_method": "traffic_visibility",
+                "is_legitimate_response": is_legitimate_response,
+                "packet_size": packet_size,
+            })
+        except Exception:
+            logger.exception("Live traffic recording failed")
+
+    def process_packet(self, packet):
+        self.record_packet_received()
+        self.last_packet_for_capture = packet
+
+        try:
+            from scapy.layers.inet import IP, TCP, UDP
+
+            if not packet.haslayer(IP):
+                self.record_packet_processed()
+                return
+
+            ip = packet[IP]
+            src_ip = ip.src
+            dst_ip = ip.dst
+
+            src_port = None
+            dst_port = None
+            tcp_flags = None
+            proto = int(getattr(packet, "proto", 6))
+
+            if packet.haslayer(TCP):
+                tcp = packet[TCP]
+                src_port = int(tcp.sport)
+                dst_port = int(tcp.dport)
+                tcp_flags = int(tcp.flags)
+                proto = 6
+            elif packet.haslayer(UDP):
+                udp = packet[UDP]
+                src_port = int(udp.sport)
+                dst_port = int(udp.dport)
+                proto = 17
+
+            # --- CAPTURE PERSISTENCE (before any gate) ---
+            # Every IP packet the sniffer delivers is persisted to the active
+            # capture session(s) it belongs to, whether or not a registered
+            # endpoint IP matches and whether or not detection later runs.
+            capture_ids = self.capture_observed_packet(
+                packet,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=src_port,
+                dst_port=dst_port,
+                proto=proto,
+                tcp_flags=tcp_flags,
+            )
+
+            # --- PROTECTED ENDPOINT VISIBILITY GATE ---
+            # Any packet touching a registered endpoint (either direction) is
+            # VISIBLE (Live Traffic, Network Flows, capture sessions).
+            # Only inbound, non-legitimate packets proceed to detection and
+            # enforcement.
+            protected_ips = self.endpoint_registry.active_protected_ips()
+            if not protected_ips:
+                self.record_packet_processed()
+                return
+
+            inbound = dst_ip in protected_ips
+            outbound = src_ip in protected_ips
+            if not (inbound or outbound):
+                self.record_packet_processed()
+                return
+
+            # If both ends are protected, treat as inbound so it is inspected.
+            protected_ip = dst_ip if inbound else src_ip
+            direction = "INBOUND" if inbound else "OUTBOUND"
+            packet_size = len(packet)
+            local_ips = set(get_local_ips())
+
+            # Track every endpoint-touching packet so locally-initiated flows
+            # are known before their inbound replies arrive.
+            connection_tracker.record_packet(
+                src_ip=src_ip,
+                src_port=src_port,
+                dst_ip=dst_ip,
+                dst_port=dst_port,
+                proto=proto,
+                local_ips=local_ips,
+            )
+
+            is_legit = inbound and connection_tracker.is_legitimate_response(
+                src_ip=src_ip,
+                src_port=src_port,
+                dst_ip=dst_ip,
+                dst_port=dst_port,
+                proto=proto,
+                local_ips=local_ips,
+            )
+
+            if not inbound or is_legit:
+                # Visibility only: no detection, no risk, no policy, no counters.
+                logger.debug(
+                    "Visibility-only %s packet: %s:%s -> %s:%s proto=%s legit_response=%s",
+                    direction, src_ip, src_port, dst_ip, dst_port, proto, is_legit,
+                )
+                self.record_visibility_only(
+                    packet,
+                    src_ip=src_ip,
+                    src_port=src_port,
+                    dst_ip=dst_ip,
+                    dst_port=dst_port,
+                    proto=proto,
+                    protected_ip=protected_ip,
+                    direction=direction,
+                    packet_size=packet_size,
+                    is_legitimate_response=bool(is_legit),
+                )
+                self.update_capture_rows(
+                    capture_ids,
+                    direction=direction,
+                    protected_ip=protected_ip,
+                    **({"verification_status": "LEGITIMATE"} if (not inbound or is_legit) else {}),
+                )
+                self.record_packet_processed()
+                return
+
+            detection = detect.classify(packet)
+            if detection is None:
+                self.record_packet_processed()
+                return
+
+            self.record_detection()
+            detection_record = detection.to_dict()
+            detection_record["direction"] = direction
+            detection_record["protected_ip"] = protected_ip
+            for key, value in (
+                ("source_port", src_port),
+                ("destination_port", dst_port),
+                ("packet_size", packet_size),
+            ):
+                if detection_record.get(key) is None:
+                    detection_record[key] = value
+            record_detection(detection_record)
+            record_live_traffic(detection_record)
+
+            self.apply_detection_to_capture(capture_ids, detection, direction, protected_ip)
+
+            if not detection.is_attack:
+                self.record_packet_processed()
+                return
+
+            detection.is_legitimate_response = False
+
+            source_ip = getattr(detection, "src_ip", None)
+            destination_ip = getattr(detection, "dst_ip", None)
+            protected_match = self.resolve_protected_match(source_ip, destination_ip)
+            protected_ip = getattr(protected_match, "protected_ip", None)
+            protected_endpoint_id = getattr(protected_match, "endpoint_id", None)
+            owner_user_id = getattr(protected_match, "owner_user_id", None)
+
+            logger.debug(
+                "MATCH: src=%s dst=%s matched_endpoint_id=%s "
+                "matched_protected_ip=%s matched_owner_user_id=%s side=%s",
+                source_ip,
+                destination_ip,
+                protected_endpoint_id,
+                protected_ip,
+                owner_user_id,
+                getattr(protected_match, "side", None),
+            )
+
+            self.publish_event(
+                "detection.attack",
+                source_ip=source_ip,
+                destination_ip=destination_ip,
+                attack_type=getattr(detection, "attack_type", None),
+                ai_confidence=getattr(detection, "ai_score", None),
+                detection_methods=list(getattr(detection, "detected_by", None) or []),
+                detection_method=getattr(detection, "detection_method", "none"),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                protocol=getattr(detection, "protocol", None),
+                packet_size=getattr(detection, "packet_size", None),
+                protected_ip=protected_ip,
+                protected_endpoint_id=protected_endpoint_id,
+                owner_user_id=owner_user_id,
+            )
+
+            risk = risk_engine.assess(detection)
+            if risk is None:
+                self.record_packet_processed()
+                return
+
+            severity = getattr(
+                getattr(risk, "risk_level", None), "value", "UNKNOWN"
+            ) or "UNKNOWN"
+
+            risk_score_value = getattr(risk, "risk_score", None)
+            if risk_score_value is not None:
+                self.attach_capture_correlation(capture_ids, risk_score=risk_score_value)
+                try:
+                    record_risk_entry(
+                        source_ip=str(source_ip or ""),
+                        destination_ip=str(destination_ip or ""),
+                        risk_score=risk_score_value,
+                        risk_level=severity,
+                        protected_ip=protected_ip,
+                        attack_type=getattr(detection, "attack_type", None),
+                    )
+                except Exception:
+                    logger.exception("Risk history recording failed")
+
+            self.publish_event(
+                "risk.assessed",
+                source_ip=source_ip,
+                destination_ip=destination_ip,
+                attack_type=getattr(detection, "attack_type", None),
+                risk_score=getattr(risk, "risk_score", None),
+                severity=severity,
+                threat_intel_score=getattr(risk, "threat_intel_score", 0.0),
+                behavior_score=getattr(risk, "behavior_score", 0.0),
+                asset_criticality=getattr(risk, "asset_criticality", "MEDIUM"),
+                detection_method=getattr(risk, "detection_method", "none"),
+                anomaly_score=getattr(risk, "anomaly_score", None),
+                owner_user_id=owner_user_id,
+            )
+
+            if protected_ip is None:
+                self.record_packet_processed()
+                return
+
+            incident, created = incident_manager.ingest_detection(
+                source_ip=detection.src_ip,
+                attack_type=detection.attack_type or "Unknown",
+                destination_ip=getattr(detection, "dst_ip", None),
+                protocol=getattr(detection, "protocol", None),
+                destination_port=getattr(detection, "dst_port", None),
+                severity=severity,
+                risk_score=getattr(risk, "risk_score", None),
+                ai_confidence=getattr(detection, "ai_score", None),
+                detection_methods=getattr(detection, "detected_by", None),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                detection_method=getattr(detection, "detection_method", "none"),
+                protected_ip=protected_ip,
+                protected_endpoint_id=protected_endpoint_id,
+                owner_user_id=owner_user_id,
+            )
+
+            self.record_incident(created)
+            self.attach_capture_correlation(capture_ids, incident_id=incident.incident_id)
+
+            incident_dict = incident.to_dict()
+            record_dashboard_incident(incident_dict)
+            logger.debug(
+                "INCIDENT: incident_id=%s incident_protected_endpoint=%s "
+                "incident_protected_ip=%s incident_owner_user_id=%s",
+                incident.incident_id,
+                incident.protected_endpoint_id,
+                incident.protected_ip,
+                incident.owner_user_id,
+            )
+
+            self.publish_event(
+                "incident.created" if created else "incident.updated",
+                **incident_dict,
+            )
+
+            policy = policy_engine.evaluate(risk, detection=detection)
+            if policy is None:
+                self.record_packet_processed()
+                return
+
+            record_policy(detection.to_dict(), risk.to_dict(), policy.to_dict())
+
+            policy_action = getattr(
+                getattr(policy, "action", None), "value", "UNKNOWN"
+            ) or "UNKNOWN"
+
+            self.publish_event(
+                "policy.evaluated",
+                incident_id=incident.incident_id,
+                source_ip=source_ip,
+                destination_ip=destination_ip,
+                action=policy_action,
+                duration_seconds=getattr(policy, "duration_seconds", 0),
+                detection_method=getattr(detection, "detection_method", "none"),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                owner_user_id=owner_user_id,
+            )
+
+            executed = execute(policy)
+            firewall_status = (
+                "BLOCKED"
+                if executed
+                and policy.action in (PolicyActionType.BLOCK, PolicyActionType.TEMP_BLOCK)
+                else "NOT_BLOCKED"
+            )
+
+            incident_manager.update_outcome(
+                incident.incident_id,
+                severity=severity,
+                risk_score=getattr(risk, "risk_score", None),
+                policy_action=policy_action,
+                firewall_status=firewall_status,
+            )
+
+            self.publish_event(
+                "firewall.action",
+                incident_id=incident.incident_id,
+                source_ip=source_ip,
+                destination_ip=destination_ip,
+                action=policy_action,
+                status=firewall_status,
+                executed=bool(executed),
+                detection_method=getattr(detection, "detection_method", "none"),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                owner_user_id=owner_user_id,
+            )
+
+            if (
+                executed
+                and policy.action in (PolicyActionType.BLOCK, PolicyActionType.TEMP_BLOCK)
+            ):
+                record_block(detection.to_dict(), policy.to_dict())
+
+            if incident_manager.should_send_alert(incident.incident_id):
+                delivered = incident_email_notifier.notify(
+                    protected_ip=protected_ip,
+                    severity=severity,
+                    incident=incident_dict,
+                    policy_action=policy_action,
+                    firewall_status=firewall_status,
+                )
+
+                if delivered:
+                    incident_manager.mark_alert_sent(incident.incident_id)
+                    self.publish_event(
+                        "alert.sent",
+                        incident_id=incident.incident_id,
+                        source_ip=source_ip,
+                        destination_ip=destination_ip,
+                        severity=severity,
+                        detection_method=getattr(detection, "detection_method", "none"),
+                        anomaly_score=getattr(detection, "anomaly_score", None),
+                        owner_user_id=owner_user_id,
+                    )
+
+            self.log_event(
+                detection, risk, policy, executed, incident.incident_id, created
+            )
+
+            self.record_packet_processed()
+
+        except Exception as exc:
+            self.record_processing_failure(exc)
+
+    @staticmethod
+    def log_event(detection, risk, policy, executed, incident_id, incident_created):
+        ai = getattr(detection, "ai_score", None)
+        logger.info(
+            "%s -> %s | Incident=%s (new=%s) | AI=%s | Risk=%.3f (%s) | Policy=%s (duration=%.1fs) | Executed=%s",
+            getattr(detection, "src_ip", "unknown"),
+            getattr(detection, "attack_type", "unknown"),
+            incident_id,
+            incident_created,
+            "N/A" if ai is None else f"{ai:.3f}",
+            getattr(risk, "risk_score", 0.0),
+            getattr(risk, "risk_level", "unknown"),
+            getattr(policy, "action", "unknown"),
+            getattr(policy, "duration_seconds", 0),
+            executed,
+        )
+
+    @property
+    def _sniffer(self):
+        return self.sniffer
+
+
+ids_app = AIIDPSApplication()
+
+try:
+    recovered_sessions = capture_session.recover_incomplete_sessions()
+    if recovered_sessions:
+        logger.warning(
+            "Recovered %d capture sessions left ACTIVE by a previous process; marked INCOMPLETE with exports generated from persisted packets.",
+            recovered_sessions,
+        )
+except Exception:
+    logger.exception("Capture-session crash recovery failed at startup.")
+
+app.register_blueprint(
+    create_runtime_observer_blueprint(require_auth, ids_app, event_bus, auth_store)
+)
+
+app.register_blueprint(create_settings_blueprint(require_auth))
+app.register_blueprint(
+    create_capture_session_blueprint(require_auth, context_provider=ids_app.capture_context)
+)
+
+
+def configure_logging():
+    log_dir = os.getenv("IDPS_LOG_DIR", "logs")
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    )
+
+    handlers = []
+
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            os.path.join(log_dir, "app_runtime.log"),
+            maxBytes=10 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        handlers.append(file_handler)
+    except OSError:
+        pass
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    if hasattr(console_handler.stream, "reconfigure"):
+        try:
+            console_handler.stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+    console_handler.setFormatter(formatter)
+    handlers.append(console_handler)
+
+    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True)
+
+
+def main():
+    configure_logging()
+    debug_mode = os.getenv("FLASK_DEBUG", "false").lower() == "true"
+    is_reloader_child = os.environ.get("WERKZEUG_RUN_MAIN") == "true"
+    should_start_ids = is_reloader_child or not debug_mode
+
+    if should_start_ids:
+        ids_app.start()
+
+    try:
+        app.run(host="127.0.0.1", port=5050, debug=debug_mode)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ids_app.stop()
+
+
+if __name__ == "__main__":
+    main()

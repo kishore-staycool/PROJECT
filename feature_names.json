@@ -1,0 +1,22 @@
+[
+  "Flow Duration",
+  "Total Fwd Packets",
+  "Total Backward Packets",
+  "Total Length of Fwd Packets",
+  "Total Length of Bwd Packets",
+  "Flow Bytes/s",
+  "Flow Packets/s",
+  "Fwd Packet Length Mean",
+  "Bwd Packet Length Mean",
+  "Packet Length Mean",
+  "Packet Length Std",
+  "Average Packet Size",
+  "SYN Flag Count",
+  "ACK Flag Count",
+  "RST Flag Count",
+  "PSH Flag Count",
+  "Down/Up Ratio",
+  "Active Mean",
+  "Idle Mean",
+  "Init_Win_bytes_forward"
+]

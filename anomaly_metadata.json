@@ -1,0 +1,32 @@
+{
+  "feature_names": [
+    "Flow Duration",
+    "Total Fwd Packets",
+    "Total Backward Packets",
+    "Total Length of Fwd Packets",
+    "Total Length of Bwd Packets",
+    "Flow Bytes/s",
+    "Flow Packets/s",
+    "Fwd Packet Length Mean",
+    "Bwd Packet Length Mean",
+    "Packet Length Mean",
+    "Packet Length Std",
+    "Average Packet Size",
+    "SYN Flag Count",
+    "ACK Flag Count",
+    "RST Flag Count",
+    "PSH Flag Count",
+    "Down/Up Ratio",
+    "Active Mean",
+    "Idle Mean",
+    "Init_Win_bytes_forward"
+  ],
+  "algorithm": "IsolationForest",
+  "contamination": 0.02,
+  "decision_function_min": -0.1678829818953681,
+  "decision_function_max": 0.2973807213509159,
+  "score_threshold": 0.5685207128150763,
+  "trained_at": 1789043010.9068677,
+  "training_sample_count": 529481,
+  "training_data_description": "Trained on 529481 rows labeled 'BENIGN' from Monday-WorkingHours.pcap_ISCX.csv (real dataset, not synthetic)."
+}
