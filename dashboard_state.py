@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any, Iterable
 
 _LOCK = threading.RLock()
@@ -19,6 +19,7 @@ _MAX_RISK = 1000
 _MAX_BLOCKS = 500
 _MAX_INCIDENTS = 500
 _MAX_POLICIES = 500
+_MAX_RECON = 500
 
 _live_traffic: deque[dict[str, Any]] = deque(maxlen=_MAX_TRAFFIC)
 _detections: deque[dict[str, Any]] = deque(maxlen=_MAX_DETECTIONS)
@@ -26,6 +27,8 @@ _risk_history: deque[dict[str, Any]] = deque(maxlen=_MAX_RISK)
 _firewall_blocks: deque[dict[str, Any]] = deque(maxlen=_MAX_BLOCKS)
 _incidents: deque[dict[str, Any]] = deque(maxlen=_MAX_INCIDENTS)
 _policies: deque[dict[str, Any]] = deque(maxlen=_MAX_POLICIES)
+# One entry per reconnaissance event (e.g. one port scan), keyed by detect.py's alert_id.
+_reconnaissance: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 
 
 def _now() -> float:
@@ -45,6 +48,11 @@ def _as_float(value, default=None):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _classification_of(record: dict[str, Any]) -> str:
+    """NORMAL / RECONNAISSANCE / ATTACK for a traffic or detection record."""
+    return record.get("classification") or ("ATTACK" if record.get("is_attack") else "NORMAL")
 
 
 def _canonical_flow_id(source_ip, source_port, destination_ip, destination_port, protocol) -> str:
@@ -130,10 +138,66 @@ def record_detection(data: dict[str, Any]) -> dict[str, Any]:
         "detection_method": data.get("detection_method") or "none",
         "detected_by": list(data.get("detected_by") or data.get("detection_methods") or []),
         "is_attack": bool(data.get("is_attack", False)),
+        "classification": _classification_of(data),
+        "alert_id": data.get("alert_id"),
     }
     with _LOCK:
         _detections.append(record)
     return record
+
+
+def record_reconnaissance(data: dict[str, Any]) -> dict[str, Any]:
+    """Create or update the dashboard entry for one reconnaissance event (e.g. a port scan).
+
+    Called for every packet of the event, so the entry keeps growing evidence (ports probed,
+    SYN count, packets) instead of freezing at the first alert. Entries are keyed by alert_id.
+    """
+    data = dict(data or {})
+    behavior = (data.get("evidence") or {}).get("behavior") or {}
+    source_ip = _first(data, "source_ip", "src_ip", default="")
+    destination_ip = _first(data, "destination_ip", "dst_ip", default="")
+    attack_type = data.get("attack_type") or data.get("suspected_attack_type") or "PortScan"
+    event_id = data.get("alert_id") or f"{source_ip}|{attack_type}|{destination_ip}"
+    ts = _as_float(data.get("timestamp"), _now())
+
+    with _LOCK:
+        record = _reconnaissance.get(event_id)
+        if record is None:
+            record = {"alert_id": event_id, "first_seen": ts, "packets_seen": 0, "peak_severity_rank": 0}
+            _reconnaissance[event_id] = record
+            while len(_reconnaissance) > _MAX_RECON:
+                _reconnaissance.popitem(last=False)
+        else:
+            _reconnaissance.move_to_end(event_id)
+        rank = {"NORMAL": 0, "SUSPICIOUS": 1, "HIGH_RISK": 2, "ATTACK": 3}.get(str(data.get("severity")), 0)
+        record.update({
+            "timestamp": ts,
+            "last_seen": ts,
+            "source_ip": str(source_ip or ""),
+            "destination_ip": str(destination_ip or ""),
+            "protected_ip": data.get("protected_ip"),
+            "attack_type": attack_type,
+            "classification": "RECONNAISSANCE",
+            "is_attack": False,
+            "severity": data.get("severity") or "SUSPICIOUS",
+            "risk_score": _as_float(data.get("risk_score")),
+            "confidence": _as_float(data.get("confidence")),
+            "detection_method": data.get("detection_method") or "none",
+            "detection_rule": data.get("detection_rule"),
+            "reasons": list(data.get("reasons") or []),
+            "scan_type": behavior.get("scan_type"),
+            "target_ip": behavior.get("target_ip"),
+            "unique_dst_ports": behavior.get("unique_dst_ports", data.get("unique_dst_ports")),
+            "unique_dst_hosts": behavior.get("unique_dst_hosts", data.get("unique_dst_hosts")),
+            "syn_count": behavior.get("syn_count", data.get("syn_count")),
+            "packet_count": behavior.get("packet_count", data.get("packet_count")),
+            "scan_span_seconds": behavior.get("scan_span_seconds"),
+            "probes_per_second": behavior.get("probes_per_second"),
+            "detection_window": behavior.get("detection_window", data.get("detection_window")),
+        })
+        record["packets_seen"] += 1
+        record["peak_severity_rank"] = max(record["peak_severity_rank"], rank)
+        return dict(record)
 
 
 def record_risk_entry(*, source_ip: str, destination_ip: str, risk_score: float, risk_level: str, protected_ip: str | None = None, timestamp: float | None = None, **extra) -> dict[str, Any]:
@@ -226,15 +290,25 @@ def get_firewall_blocks(protected_ips: set[str] | None = None, limit: int = 200)
         return _copy_filtered(_firewall_blocks, protected_ips, limit)
 
 
+def get_reconnaissance_events(protected_ips: set[str] | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    """Reconnaissance events (one per scan), newest first."""
+    with _LOCK:
+        return _copy_filtered(_reconnaissance.values(), protected_ips, limit)
+
+
 def get_dashboard_snapshot(protected_ips: set[str] | None = None) -> dict[str, Any]:
     with _LOCK:
         traffic = [dict(x) for x in _live_traffic if _matches_protected(x, protected_ips)]
         detections = [dict(x) for x in _detections if _matches_protected(x, protected_ips)]
         incidents = [dict(x) for x in _incidents if _matches_protected(x, protected_ips)]
         blocks = [dict(x) for x in _firewall_blocks if _matches_protected(x, protected_ips)]
+        recon_events = [dict(x) for x in _reconnaissance.values() if _matches_protected(x, protected_ips)]
 
+    recon_events.sort(key=lambda row: float(row.get("timestamp") or 0.0), reverse=True)
     attack_count = sum(1 for x in detections if x.get("is_attack"))
-    normal_count = sum(1 for x in traffic if not x.get("is_attack"))
+    # NORMAL means classified NORMAL; reconnaissance and attack traffic are never counted as normal.
+    normal_count = sum(1 for x in traffic if _classification_of(x) == "NORMAL")
+    recon_packets = sum(1 for x in traffic if _classification_of(x) == "RECONNAISSANCE")
     total = len(traffic)
     normal_pct = round((normal_count / total) * 100, 2) if total else 0.0
 
@@ -246,6 +320,9 @@ def get_dashboard_snapshot(protected_ips: set[str] | None = None) -> dict[str, A
         "active_blocks": blocks,
         "traffic_records": total,
         "detection_records": len(detections),
+        "total_reconnaissance": len(recon_events),
+        "reconnaissance_packets": recon_packets,
+        "reconnaissance_events": recon_events[:50],
     }
 
 
@@ -257,3 +334,4 @@ def clear_dashboard_state() -> None:
         _firewall_blocks.clear()
         _incidents.clear()
         _policies.clear()
+        _reconnaissance.clear()

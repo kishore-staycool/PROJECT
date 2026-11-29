@@ -40,6 +40,7 @@ from dashboard_state import (
     record_incident as record_dashboard_incident,
     record_live_traffic,
     record_policy,
+    record_reconnaissance,
     record_risk_entry,
 )
 from event_bus import event_bus
@@ -64,6 +65,19 @@ import capture_session
 from capture_attribution import CaptureAttributor
 
 logger = logging.getLogger(__name__)
+_SEVERITY_TO_RISK_LEVEL = {
+    "NORMAL": "NORMAL",
+    "SUSPICIOUS": "LOW",
+    "HIGH_RISK": "MEDIUM",
+    "ATTACK": "HIGH",
+}
+
+
+def _dashboard_severity(detect_severity: str) -> str:
+    """Translate detect.py's own severity vocabulary into the
+    NORMAL/LOW/MEDIUM/HIGH/CRITICAL buckets the dashboard expects,
+    so scan/attack rows stop landing in UNCLASSIFIED."""
+    return _SEVERITY_TO_RISK_LEVEL.get(str(detect_severity), "LOW")
 
 load_dotenv(find_dotenv(usecwd=True))
 auth_store = AuthStore(os.getenv("IDPS_AUTH_DB", "data/idps.db"))
@@ -1120,6 +1134,53 @@ class AIIDPSApplication:
         except Exception:
             logger.exception("Live traffic recording failed")
 
+    def handle_reconnaissance(self, detection, detection_record, protected_ip):
+        """Surface a RECONNAISSANCE detection (e.g. a port scan) without enforcement.
+
+        Live Traffic rows already carry classification=RECONNAISSANCE. Here the scan event is
+        kept up to date on the dashboard (one entry per scan), and once per event
+        (detection.new_alert) a risk-history entry and a ``detection.reconnaissance`` event are
+        published. Reconnaissance creates no incident and triggers no policy or firewall action.
+        Must never raise into the packet pipeline.
+        """
+        try:
+            record_reconnaissance(detection_record)
+            if not getattr(detection, "new_alert", False):
+                return
+
+            match = self.resolve_protected_match(detection.src_ip, detection.dst_ip)
+            owner_user_id = getattr(match, "owner_user_id", None)
+            behavior = (getattr(detection, "evidence", None) or {}).get("behavior") or {}
+
+            record_risk_entry(
+                source_ip=str(detection.src_ip or ""),
+                destination_ip=str(detection.dst_ip or ""),
+                risk_score=detection.risk_score,
+                risk_level=detection.severity,
+                protected_ip=protected_ip,
+                attack_type=detection.attack_type,
+                classification="RECONNAISSANCE",
+            )
+            self.publish_event(
+                "detection.reconnaissance",
+                alert_id=detection.alert_id,
+                source_ip=detection.src_ip,
+                destination_ip=detection.dst_ip,
+                attack_type=detection.attack_type,
+                classification="RECONNAISSANCE",
+                severity=detection.severity,
+                risk_score=detection.risk_score,
+                confidence=detection.confidence,
+                scan_type=behavior.get("scan_type"),
+                unique_dst_ports=behavior.get("unique_dst_ports"),
+                syn_count=behavior.get("syn_count"),
+                reasons=list(detection.reasons or []),
+                protected_ip=protected_ip,
+                owner_user_id=owner_user_id,
+            )
+        except Exception:
+            logger.exception("Reconnaissance handling failed")
+
     def process_packet(self, packet):
         self.record_packet_received()
         self.last_packet_for_capture = packet
@@ -1244,6 +1305,7 @@ class AIIDPSApplication:
             detection_record = detection.to_dict()
             detection_record["direction"] = direction
             detection_record["protected_ip"] = protected_ip
+            detection_record["severity"] = _dashboard_severity(detection.severity)
             for key, value in (
                 ("source_port", src_port),
                 ("destination_port", dst_port),
@@ -1257,6 +1319,10 @@ class AIIDPSApplication:
             self.apply_detection_to_capture(capture_ids, detection, direction, protected_ip)
 
             if not detection.is_attack:
+                # Reconnaissance (port scan) is neither NORMAL nor a confirmed attack: show it on
+                # the dashboard, but do not run risk/incident/policy/firewall for it.
+                if getattr(detection, "is_reconnaissance", False):
+                    self.handle_reconnaissance(detection, detection_record, protected_ip)
                 self.record_packet_processed()
                 return
 
@@ -1352,8 +1418,6 @@ class AIIDPSApplication:
                 anomaly_score=getattr(detection, "anomaly_score", None),
                 detection_method=getattr(detection, "detection_method", "none"),
                 protected_ip=protected_ip,
-                protected_endpoint_id=protected_endpoint_id,
-                owner_user_id=owner_user_id,
             )
 
             self.record_incident(created)
@@ -1362,12 +1426,9 @@ class AIIDPSApplication:
             incident_dict = incident.to_dict()
             record_dashboard_incident(incident_dict)
             logger.debug(
-                "INCIDENT: incident_id=%s incident_protected_endpoint=%s "
-                "incident_protected_ip=%s incident_owner_user_id=%s",
+                "INCIDENT: incident_id=%s incident_protected_ip=%s",
                 incident.incident_id,
-                incident.protected_endpoint_id,
                 incident.protected_ip,
-                incident.owner_user_id,
             )
 
             self.publish_event(

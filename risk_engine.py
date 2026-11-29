@@ -49,26 +49,19 @@ class RiskAssessment:
 
 
 def _safe_numeric(value: float | None) -> float | None:
-    """Return a JSON-safe numeric value.
-    
-    - Returns None for None input
-    - Returns None for NaN or infinity
-    - Clamps to [0, 100] for risk scores
-    """
     if value is None:
         return None
     try:
         f = float(value)
     except (TypeError, ValueError):
         return None
-    
     if math.isnan(f) or math.isinf(f):
         return None
-    
     return f
 
 
 _ATTACK_TYPE_BASE_SCORES: dict[str, float] = {
+    # Human-readable labels (kept for any future caller that already uses them)
     "DDoS Attack": 95.0,
     "Port Scan": 60.0,
     "Brute Force Attempt": 75.0,
@@ -79,6 +72,19 @@ _ATTACK_TYPE_BASE_SCORES: dict[str, float] = {
     "Path Traversal": 80.0,
     "AI Detected Threat": 85.0,
     "Unknown Anomalous Activity": 65.0,
+    # detect.py's ACTUAL attack_type vocabulary (DetectionResult.attack_type /
+    # _LABEL_MAP / behavioral-engine _Verdict.attack_type) -- without these,
+    # every real detection fell through to the 50.0 default below, producing
+    # an identical risk_score for every attack type.
+    "DDoS": 95.0,
+    "DoS": 90.0,
+    "PortScan": 60.0,       # defensive only: app.py routes PortScan through
+                            # handle_reconnaissance(), never through assess()
+    "BruteForce": 75.0,
+    "WebAttack": 85.0,
+    "Infiltration": 80.0,
+    "Bot": 85.0,
+    "Anomaly": 65.0,
 }
 
 _CRITICALITY_MULTIPLIERS: dict[str, float] = {
@@ -111,11 +117,12 @@ def _anomaly_score_value(anomaly_score: float | None) -> float:
 def _detection_method_score(detected_by: list[str] | None) -> float:
     if not detected_by:
         return 0.0
-    
-    has_rule = any(s.startswith("rule:") for s in detected_by)
+    # detect.py's _fuse() adds plain "rule" / "ai" / "anomaly" strings (no
+    # colon prefix) to detected_by -- match those directly instead of a
+    # "rule:"/"anomaly:" prefix that detect.py never actually produces.
+    has_rule = "rule" in detected_by
     has_ai = "ai" in detected_by
-    has_anomaly = any(s.startswith("anomaly:") for s in detected_by)
-    
+    has_anomaly = "anomaly" in detected_by
     score = 0.0
     if has_rule:
         score += 0.5
@@ -123,7 +130,6 @@ def _detection_method_score(detected_by: list[str] | None) -> float:
         score += 0.3
     if has_anomaly:
         score += 0.2
-    
     return min(1.0, score)
 
 
@@ -140,32 +146,21 @@ def _risk_level_from_score(score: float) -> RiskLevel:
 
 
 def assess(detection: DetectionResult, asset_criticality: str = "MEDIUM") -> RiskAssessment | None:
-    """Assess risk for a detection.
-    
-    Returns None only if detection is None.
-    Always returns numeric values that are JSON-safe (no NaN, no infinity).
-    """
     if detection is None:
         return None
-    
     attack_score = _attack_type_score(detection.attack_type)
     ai_score = _ai_confidence_score(detection.ai_score)
     anomaly = _anomaly_score_value(detection.anomaly_score)
     method_score = _detection_method_score(detection.detected_by)
-    
     threat_intel = (attack_score * 0.5 + ai_score * 30.0 + anomaly * 20.0) / 100.0
     threat_intel = max(0.0, min(1.0, threat_intel))
-    
     behavior = method_score
     behavior = max(0.0, min(1.0, behavior))
-    
     base_risk = attack_score * 0.6 + ai_score * 25.0 + anomaly * 15.0
     multiplier = _CRITICALITY_MULTIPLIERS.get(asset_criticality, 1.0)
     risk_score = base_risk * multiplier
     risk_score = max(0.0, min(100.0, risk_score))
-    
     risk_level = _risk_level_from_score(risk_score)
-    
     return RiskAssessment(
         risk_score=_safe_numeric(risk_score),
         risk_level=risk_level,

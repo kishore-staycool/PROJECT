@@ -1,4 +1,3 @@
-# Placeholder: policy_engine.py
 """Policy engine for mapping risk to actions.
 
 This module decides what action to take (LOG, NOTIFY, BLOCK) based on
@@ -47,10 +46,10 @@ def evaluate(
     """Evaluate a policy decision from a risk assessment and detection.
 
     This is a simplified policy:
-      - LOW risk → LOG
-      - MEDIUM risk → NOTIFY
-      - HIGH risk → TEMP_BLOCK (e.g., 300 seconds)
-      - CRITICAL risk → BLOCK (longer or indefinite)
+      - LOW risk -> LOG
+      - MEDIUM risk -> NOTIFY
+      - HIGH risk -> TEMP_BLOCK (e.g., 300 seconds)
+      - CRITICAL risk -> BLOCK (longer or indefinite)
 
     Legitimate responses should never reach HIGH/CRITICAL in a well-tuned system.
     """
@@ -103,4 +102,14 @@ def evaluate(
     )
 
 
-policy_engine = PolicyDecision
+class _PolicyEngine:
+    """Thin wrapper so `policy_engine.evaluate(...)` reaches the real
+    evaluate() function above, instead of resolving to the PolicyDecision
+    dataclass itself (the original bug: policy_engine = PolicyDecision)."""
+
+    @staticmethod
+    def evaluate(risk: RiskAssessment, detection: Optional[Any] = None) -> Optional[PolicyDecision]:
+        return evaluate(risk, detection=detection)
+
+
+policy_engine = _PolicyEngine()

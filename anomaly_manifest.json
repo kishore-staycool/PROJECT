@@ -1,11 +1,8 @@
 {
   "schema_version": "1.0",
-  "algorithm": "IsolationForest",
-  "feature_schema": "feature_names.json",
   "feature_count": 20,
   "artifacts": {
     "model": "anomaly_isolation_forest.pkl",
     "metadata": "anomaly_metadata.json"
-  },
-  "notes": "Optional artifact -- absent by default in this repository (no CIC-IDS2017 dataset is checked in here, same as advanced_ids_model.h5). See train_anomaly_model.py to fit a real model from real labeled flow data. Runtime must validate feature count/order and metadata before enabling anomaly inference, and must never fabricate a score when the artifact is missing or incompatible."
+  }
 }

@@ -134,7 +134,7 @@ class ConnectionTracker:
                 return conn
 
             # New flow
-            initiator_ip = src_ip if src_ip in local_ips else dst_ip
+            initiator_ip = src_ip 
             conn = Connection(
                 initiator_ip=initiator_ip,
                 start_time=now,

@@ -23,10 +23,10 @@
   ],
   "algorithm": "IsolationForest",
   "contamination": 0.02,
-  "decision_function_min": -0.1678829818953681,
-  "decision_function_max": 0.2973807213509159,
-  "score_threshold": 0.5685207128150763,
-  "trained_at": 1789043010.9068677,
-  "training_sample_count": 529481,
-  "training_data_description": "Trained on 529481 rows labeled 'BENIGN' from Monday-WorkingHours.pcap_ISCX.csv (real dataset, not synthetic)."
+  "decision_function_min": -0.16935800547114221,
+  "decision_function_max": 0.3073272658608166,
+  "score_threshold": 0.6447173519795979,
+  "trained_at": 1795798599.5727227,
+  "training_sample_count": 2271320,
+  "training_data_description": "Trained on 2271320 benign rows from benign_runtime_flows.csv using the runtime feature set in feature_names.json."
 }

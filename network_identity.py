@@ -101,6 +101,61 @@ def _classify_kind(name: str, description: str | None) -> str | None:
     return None
 
 
+def _iface_addresses(iface) -> tuple[str, ...]:
+    """Collect every usable address Scapy knows for an interface.
+
+    Scapy's single ``iface.ip`` can miss adapters (e.g. VirtualBox Host-Only)
+    whose address is only present in ``iface.ips``. Only addresses are
+    returned here; the interface identifier is never derived from them.
+    """
+    found: list[str] = []
+
+    def add(value) -> None:
+        if (
+            isinstance(value, str)
+            and value not in {"0.0.0.0", "::"}
+            and not value.lower().startswith("fe80")
+            and _is_ip(value)
+            and value not in found
+        ):
+            found.append(value)
+
+    add(getattr(iface, "ip", None))
+    ips = getattr(iface, "ips", None)
+    try:
+        groups = ips.values() if hasattr(ips, "values") else [ips or ()]
+        for group in groups:
+            if isinstance(group, str):
+                add(group)
+            else:
+                for value in group or ():
+                    add(value)
+    except Exception as exc:  # noqa: BLE001 - metadata is best-effort
+        logger.debug("Reading iface.ips failed: %s", exc)
+    return tuple(found)
+
+
+def _os_addresses_by_name() -> dict[str, tuple[str, ...]]:
+    """OS-reported IPv4 addresses keyed by lowercase adapter name.
+
+    Requires the optional ``psutil`` package; returns an empty mapping when it
+    is unavailable or fails.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return {}
+    result: dict[str, tuple[str, ...]] = {}
+    try:
+        for name, entries in psutil.net_if_addrs().items():
+            addrs = tuple(e.address for e in entries if e.family == socket.AF_INET and _is_ip(e.address))
+            if addrs:
+                result[name.lower()] = addrs
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("psutil address discovery failed: %s", exc)
+    return result
+
+
 def get_interfaces() -> list[NetworkInterface]:
     """Return capture interfaces using Scapy/Npcap identifiers when available.
 
@@ -113,16 +168,21 @@ def get_interfaces() -> list[NetworkInterface]:
 
         result: list[NetworkInterface] = []
         items = getattr(getattr(conf, "ifaces", None), "items", lambda: [])()
+        os_addresses = _os_addresses_by_name()
         for scapy_key, iface in items:
+            # Identifier is taken from Scapy exactly as before; never from an IP.
             capture_name = str(getattr(iface, "name", None) or scapy_key)
             address = getattr(iface, "ip", None)
-            addresses = (address,) if (
-                isinstance(address, str)
-                and address not in {"0.0.0.0", "::"}
-                and _is_ip(address)
-            ) else ()
             description = getattr(iface, "description", None)
-            kind = "loopback" if address in {"127.0.0.1", "::1"} or str(scapy_key).endswith("NPF_Loopback") else _classify_kind(capture_name, str(description) if description else None)
+            addresses = _iface_addresses(iface)
+            if not addresses:
+                addresses = (
+                    os_addresses.get(capture_name.lower())
+                    or os_addresses.get(str(description or "").lower())
+                    or ()
+                )
+            is_loop = any(a in {"127.0.0.1", "::1"} for a in addresses) or address in {"127.0.0.1", "::1"}
+            kind = "loopback" if is_loop or str(scapy_key).endswith("NPF_Loopback") else _classify_kind(capture_name, str(description) if description else None)
             result.append(NetworkInterface(name=capture_name, addresses=addresses, up=None, kind=kind, description=str(description) if description else None))
         if result:
             return result
@@ -159,4 +219,4 @@ def is_local_ip(ip: str, local_ips: set[str] | None = None) -> bool:
     if not _is_ip(ip):
         return False
     addresses = local_ips if local_ips is not None else get_local_ips()
-    return ip in addresses
+    return ip in addresses 

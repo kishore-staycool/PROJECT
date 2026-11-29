@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
+_ATTACK_FAMILY = {"DoS": "FLOOD", "DDoS": "FLOOD"}
 
 DEFAULT_DEDUP_WINDOW_SECONDS = 60.0
 MAX_INCIDENTS = 1000
@@ -271,9 +272,10 @@ class IncidentManager:
         protocol: int | str | None,
         destination_port: int | None,
     ) -> tuple[str, str, str, str, str]:
+        family = _ATTACK_FAMILY.get(str(attack_type), str(attack_type))
         return (
             str(source_ip),
-            str(attack_type),
+            family,
             str(destination_ip or ""),
             str(protocol if protocol is not None else ""),
             str(destination_port if destination_port is not None else ""),

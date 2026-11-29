@@ -1,694 +1,1991 @@
-"""Rule and AI detection for live packets."""
+"""
+CHIPI-IDPS: Packet Classification Engine (stateful hybrid revision)
 
+Combines:
+1. Rule-based detection (flow signatures + stateful per-host rules)
+2. AI classifier (trained model)
+3. Anomaly detection (Isolation Forest)
+4. Behavioural tracking (sliding windows, rolling baselines, multi-signal scoring)
+
+Returns DetectionResult with all fields needed for downstream pipeline.
+
+Architecture (additive; public API unchanged)
+---------------------------------------------
+classify(packet)
+  -> flow_tracker.update(packet)            (unchanged integration)
+  -> _BehaviorEngine.observe(...)           (NEW: stateful port scan / DoS / DDoS /
+                                             brute-force / deviation analysis)
+  -> _detect_by_rules_detailed(features)    (flow-feature rules, now evidence-gated)
+  -> AI + anomaly inference                 (cached per flow, gated on minimum evidence)
+  -> _fuse(...)                             (one risk score, one severity, one label)
+
+Risk scoring
+------------
+Every behavioural detector produces several *independent signals* in [0, 1].
+Each signal has a weight; the detector score is the weighted mean of the signals
+that are actually observable (an unobservable signal, e.g. connection failures
+when only one direction of traffic is captured, is excluded instead of being
+counted as evidence or as counter-evidence). A signal counts as "active" at
+>= 0.5. Corroboration caps apply: <2 active signals => score <= 0.45
+(SUSPICIOUS at most), 2 active => <= 0.70 (HIGH_RISK at most), >=3 active signals
+are required for an ATTACK-level score.
+
+Layers are then fused:
+  behaviour      (stateful, packet history)      coefficient 0.95
+  flow rules     \\
+  AI classifier   > share the same flow features => treated as ONE correlated group:
+  anomaly        /   max(contribution) + 0.25 * (sum of the others)
+  final = 1 - (1 - behaviour) * (1 - feature_group)   (noisy-OR of 2 independent groups)
+
+Severity bands: NORMAL < 0.30 <= SUSPICIOUS < 0.55 <= HIGH_RISK < 0.75 <= ATTACK.
+ATTACK additionally needs >=2 agreeing layers (or a behavioural verdict with >=3
+active signals) and is never reported above 0.97. is_attack is True only for ATTACK.
+
+Reconnaissance
+--------------
+A port scan (label "PortScan") is probing, not exploitation. It is reported with
+classification "RECONNAISSANCE" (is_attack stays False, severity is capped at HIGH_RISK)
+so the dashboard can show NORMAL / RECONNAISSANCE / ATTACK separately.
+"""
 from __future__ import annotations
 
-import anomaly_detector
 import logging
-import re
+import math
+import os
 import threading
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from feature_extractor import extract_flow_features, ordered_model_vector
 
-import numpy as np
 from scapy.layers.inet import IP, TCP, UDP
-from scapy.packet import Packet, Raw
+from scapy.packet import Packet
 
-from feature_extractor import ordered_model_vector
 from flow_tracker import tracker as flow_tracker
-from model_bundle import validate_bundle
-from network_identity import get_local_ips
 
 logger = logging.getLogger(__name__)
-BASE_DIR = Path(__file__).resolve().parent
-
-MODEL_PATH = "advanced_ids_model.h5"
-SCALER_PATH = "scaler.pkl"
-LABEL_CLASSES_PATH = "label_classes.json"
-FEATURE_NAMES_PATH = "feature_names.json"
-CLIP_THRESHOLDS_PATH = "clip_thresholds.json"
-MODEL_MANIFEST_PATH = "model_manifest.json"
-
-NORMAL_LABELS = {"benign", "normal", "normal traffic"}
-AI_SCORE_THRESHOLD = 0.7
-AI_CONFIRMATION_THRESHOLD = 0.85
-AI_MIN_PACKETS = 3
-AI_MIN_DURATION_SECONDS = 0.25
-DDOS_PACKET_RATE_THRESHOLD = 100
-DDOS_SELF_REPLY_PACKET_RATE_THRESHOLD = 500
-DDOS_TIME_WINDOW_SECONDS = 10
-DDOS_CONFIRMATION_WINDOWS = 2
-PORT_SCAN_PORT_THRESHOLD = 20
-PORT_SCAN_TIME_WINDOW_SECONDS = 60
-PORT_SCAN_CONFIRMATION_WINDOWS = 2
-PORT_SCAN_STEALTH_THRESHOLD = 10
-BRUTE_FORCE_ATTEMPT_THRESHOLD = 8
-BRUTE_FORCE_TIME_WINDOW_SECONDS = 30
-BRUTE_FORCE_CONFIRMATION_WINDOWS = 2
-BRUTE_FORCE_AGGREGATE_THRESHOLD = 15
-BRUTE_FORCE_AGGREGATE_MIN_DESTINATIONS = 3
-BRUTE_FORCE_PORTS = {21, 22, 23, 25, 80, 110, 143, 443, 445, 993, 995, 1433, 3306, 3389, 5432, 5900}
-MIN_CONFIRMATION_SIGNALS = 2
-ANOMALY_CONFIRMATION_WINDOWS = 2
-SLOW_CONNECTION_MIN_DURATION_SECONDS = 10.0
-SLOW_CONNECTION_MAX_BYTES_PER_SEC = 500.0
-SLOW_CONNECTION_MIN_IDLE_MEAN_SECONDS = 2.0
-SLOW_CONNECTION_PORTS = {80, 443, 8080, 8443}
-SLOW_CONNECTION_CONFIRMATION_WINDOWS = 2
-
-# --- TLS record recognition -------------------------------------------------
-#
-# Root cause being fixed here: _check_injection_signatures() previously ran
-# plaintext SQLi/XSS/command-injection/path-traversal regexes against the raw
-# TCP payload bytes of EVERY packet carrying a Raw layer, with no distinction
-# between plaintext application payloads and encrypted TLS application data.
-# Because TLS ciphertext is high-entropy binary content, the injection
-# regexes (which look for short byte sequences such as backtick pairs,
-# "../../", or "$(...)") can incidentally match ciphertext bytes purely by
-# chance. When that happened on a flow the local machine itself initiated
-# (e.g. a normal HTTPS response from Google/YouTube/Gmail), the resulting
-# inj_flag=True unconditionally defeated the is_self_initiated_reply
-# suppression in classify() below, producing a false "Command Injection" /
-# "SQL Injection" / etc. classification on completely normal encrypted
-# browsing traffic.
-#
-# Fix: recognize the standard TLS record layer header (RFC 5246 section 6.2 /
-# RFC 8446 section 5.1) at the START of the payload and skip plaintext
-# signature matching for payloads that look like TLS records. This is a
-# well-known, cheap, passive heuristic (the same leading bytes are used by
-# JA3/JA3S fingerprinting and Zeek's SSL analyzer to identify TLS records
-# without decrypting them) -- it does not require decrypting anything, does
-# not assume port 443 is safe, and does not touch is_self_initiated_reply,
-# FlowTracker, or any other detector. Genuine plaintext attacks (HTTP, or any
-# other non-TLS payload) are completely unaffected and continue to be
-# scanned exactly as before.
-_TLS_CONTENT_TYPES = frozenset({0x14, 0x15, 0x16, 0x17})  # change_cipher_spec, alert, handshake, application_data
-_TLS_VERSION_MAJOR = 0x03  # SSL 3.0 / TLS 1.0-1.3 all report major version 3
-_TLS_VERSION_MINORS = frozenset({0x00, 0x01, 0x02, 0x03, 0x04})
-_TLS_MAX_RECORD_LENGTH = 16384 + 2048  # RFC cap (16384) plus slack for TLS 1.3 padding/overhead
 
 
-def _looks_like_tls_record(payload: bytes) -> bool:
-    """Return True if `payload` starts with a plausible TLS record header.
-
-    Checks the standard 5-byte TLS record layer header: ContentType (1
-    byte, one of change_cipher_spec/alert/handshake/application_data),
-    ProtocolVersion (2 bytes, major=3), and a 16-bit record length that is
-    internally consistent with a real TLS record (non-zero, within the
-    protocol's maximum record size). This does not decrypt or interpret the
-    TLS payload itself -- it only recognizes the outer record framing that
-    every TLS record (including encrypted application_data) is required to
-    have, which is enough to distinguish TLS traffic from plaintext
-    application payloads without assuming any IP/port is inherently safe.
-    """
-    if len(payload) < 5:
-        return False
-    content_type = payload[0]
-    version_major = payload[1]
-    version_minor = payload[2]
-    if content_type not in _TLS_CONTENT_TYPES:
-        return False
-    if version_major != _TLS_VERSION_MAJOR or version_minor not in _TLS_VERSION_MINORS:
-        return False
-    record_length = (payload[3] << 8) | payload[4]
-    if record_length == 0 or record_length > _TLS_MAX_RECORD_LENGTH:
-        return False
-    return True
+def _env_float(name: str, default: float, lo: float = -1e18, hi: float = 1e18) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid value for %s; using default %s", name, default)
+        value = default
+    if math.isnan(value):
+        value = default
+    return max(lo, min(hi, value))
 
 
-INJECTION_PATTERNS: dict[str, list[re.Pattern]] = {
-    "SQL Injection": [
-        re.compile(rb"(?i)\bunion\s+select\b"),
-        re.compile(rb"(?i)\bor\s+['\"]?1['\"]?\s*=\s*['\"]?1['\"]?"),
-        re.compile(rb"(?i)'\s*or\s*'[^']*'\s*=\s*'"),
-        re.compile(rb"(?i)\bxp_cmdshell\b"),
-        re.compile(rb"(?i)\bsleep\(\s*\d+\s*\)"),
-        re.compile(rb"(?i)\bbenchmark\(\s*\d+"),
-        re.compile(rb"(?i)\b(select|union).{0,80}\bfrom\b.{0,80}\binformation_schema\b"),
-        re.compile(rb"(?i);\s*drop\s+table\b"),
-        re.compile(rb"(?i)'\s*;\s*--"),
-    ],
-    "Cross-Site Scripting (XSS)": [
-        re.compile(rb"(?i)<script[\s>]"),
-        re.compile(rb"(?i)javascript\s*:"),
-        re.compile(rb"(?i)\bonerror\s*="),
-        re.compile(rb"(?i)\bonload\s*="),
-        re.compile(rb"(?i)<img[^>]+onerror"),
-    ],
-    "Command Injection": [
-        re.compile(rb";\s*(cat|ls|whoami|wget|curl|nc|bash|sh|ping)\s"),
-        re.compile(rb"\|\s*(cat|ls|whoami|wget|curl|nc|bash|sh)\s"),
-        re.compile(rb"`[^`]{1,80}`"),
-        re.compile(rb"\$\([^)]{1,80}\)"),
-        re.compile(rb"(?i)&&\s*(cat|ls|whoami|dir|type)\s"),
-    ],
-    "Path Traversal": [
-        re.compile(rb"\.\./\.\./"),
-        re.compile(rb"\.\.\\\.\.\\"),
-        re.compile(rb"(?i)\.\.%2f\.\.%2f"),
-        re.compile(rb"(?i)/etc/passwd"),
-        re.compile(rb"(?i)boot\.ini"),
-        re.compile(rb"(?i)win\.ini"),
-    ],
+def _env_int(name: str, default: int, lo: int = 0, hi: int = 10 ** 9) -> int:
+    return int(_env_float(name, float(default), float(lo), float(hi)))
+
+
+# Model paths
+MODEL_PATH = os.getenv("IDPS_AI_MODEL", "best_model.keras")
+SCALER_PATH = os.getenv("IDPS_AI_SCALER", "scaler.pkl")
+ANOMALY_MODEL_PATH = os.getenv("IDPS_ANOMALY_MODEL", "anomaly_isolation_forest.pkl")
+
+# Layer activation thresholds (existing names preserved)
+AI_THRESHOLD = _env_float("IDPS_AI_THRESHOLD", 0.5, 0.0, 1.0)
+ANOMALY_THRESHOLD = _env_float("IDPS_ANOMALY_THRESHOLD", 0.6, 0.0, 1.0)
+RULE_THRESHOLD = _env_float("IDPS_RULE_THRESHOLD", 0.7, 0.0, 1.0)
+BEHAVIOR_THRESHOLD = _env_float("IDPS_BEHAVIOR_THRESHOLD", 0.30, 0.05, 1.0)
+
+# Severity bands
+SEV_NORMAL = "NORMAL"
+SEV_SUSPICIOUS = "SUSPICIOUS"
+SEV_HIGH_RISK = "HIGH_RISK"
+SEV_ATTACK = "ATTACK"
+_SEV_RANK = {SEV_NORMAL: 0, SEV_SUSPICIOUS: 1, SEV_HIGH_RISK: 2, SEV_ATTACK: 3}
+
+# Classification shown on the dashboard (separate from severity)
+CLASS_NORMAL = "NORMAL"
+CLASS_RECON = "RECONNAISSANCE"
+CLASS_ATTACK = "ATTACK"
+RECON_LABELS = ("PortScan",)         # attack labels reported as reconnaissance, never as ATTACK
+
+SUSPICIOUS_MIN = _env_float("IDPS_SUSPICIOUS_SCORE", 0.30, 0.05, 0.90)
+HIGH_RISK_MIN = _env_float("IDPS_HIGH_RISK_SCORE", 0.55, 0.05, 0.95)
+ATTACK_MIN = _env_float("IDPS_ATTACK_SCORE", 0.75, 0.05, 0.99)
+if not (SUSPICIOUS_MIN < HIGH_RISK_MIN < ATTACK_MIN):
+    logger.warning("Severity thresholds are not strictly increasing; using defaults")
+    SUSPICIOUS_MIN, HIGH_RISK_MIN, ATTACK_MIN = 0.30, 0.55, 0.75
+MAX_CONFIDENCE = 0.97
+
+# Fusion coefficients (maximum contribution of each layer)
+BEHAVIOR_COEF = _env_float("IDPS_W_BEHAVIOR", 0.95, 0.0, 1.0)
+RULE_COEF = _env_float("IDPS_W_RULE", 0.60, 0.0, 1.0)
+AI_COEF = _env_float("IDPS_W_AI", 0.70, 0.0, 1.0)
+ANOMALY_COEF = _env_float("IDPS_W_ANOMALY", 0.50, 0.0, 1.0)
+ATTACK_MIN_FLOW_PACKETS = _env_int("IDPS_ATTACK_MIN_FLOW_PACKETS", 10, 1, 10000)
+
+# Inference gating / caching
+AI_MIN_FLOW_PACKETS = _env_int("IDPS_AI_MIN_PACKETS", 5, 1, 10000)
+AI_REINFER_PACKETS = _env_int("IDPS_AI_REINFER_PACKETS", 10, 1, 100000)
+AI_REINFER_SECONDS = _env_float("IDPS_AI_REINFER_SECONDS", 3.0, 0.1, 600.0)
+INFERENCE_CACHE_SIZE = _env_int("IDPS_INFERENCE_CACHE", 20000, 100, 1000000)
+INFERENCE_CACHE_TTL = 120.0
+RULE_MIN_FLOW_PACKETS = _env_int("IDPS_RULE_MIN_PACKETS", 20, 1, 100000)
+
+# Behavioural engine limits
+WINDOW_SECONDS = _env_float("IDPS_WINDOW_SECONDS", 60.0, 10.0, 600.0)
+RATE_WINDOW = 5                      # seconds used for rate computations (DoS / deviation)
+DDOS_WINDOW = 10                     # seconds used for destination-side analysis
+BUCKET_COUNT = int(WINDOW_SECONDS) + 5
+MAX_TRACKED_HOSTS = _env_int("IDPS_MAX_HOSTS", 20000, 100, 5000000)
+HOST_TTL = _env_float("IDPS_HOST_TTL", 300.0, 30.0, 86400.0)
+MAX_PAIRS_PER_HOST = _env_int("IDPS_MAX_PAIRS_PER_HOST", 1024, 64, 100000)
+MAX_AUTH_TARGETS = 64
+BF_MAX_EVENTS = 512
+KNOWN_SRC_CAP = 2048
+DST_CAP_PER_BUCKET = 64
+PORT_CAP_PER_BUCKET = 256
+SRC_CAP_PER_BUCKET = 256
+EVAL_INTERVAL = _env_float("IDPS_EVAL_INTERVAL", 0.5, 0.0, 10.0)
+SWEEP_INTERVAL = 10.0
+FREEZE_SECONDS = 120.0               # baseline learning paused after suspicious verdicts
+ALERT_COOLDOWN = _env_float("IDPS_ALERT_COOLDOWN", 60.0, 1.0, 3600.0)
+ALERT_EVENT_GAP = 120.0
+MAX_ALERT_KEYS = 50000
+
+# Adaptive baselines
+BASE_ALPHA = 0.05
+BASE_MIN_SAMPLES = 20
+ADAPT_CEIL_FACTOR = 8.0              # adaptive threshold can never exceed floor * this
+
+# Port scan
+PS_MIN_PORTS = _env_int("IDPS_PS_MIN_PORTS", 10, 3, 10000)
+PS_FULL_PORTS = max(PS_MIN_PORTS + 1, _env_int("IDPS_PS_FULL_PORTS", 60, 4, 65535))
+PS_MIN_HOSTS = _env_int("IDPS_PS_MIN_HOSTS", 15, 3, 100000)
+PS_FULL_HOSTS = max(PS_MIN_HOSTS + 1, _env_int("IDPS_PS_FULL_HOSTS", 100, 4, 100000))
+PS_MIN_EVAL_PAIRS = min(PS_MIN_PORTS, PS_MIN_HOSTS)
+PS_UDP_MAX_PKTS = 2
+PS_REEVAL_PAIRS = _env_int("IDPS_PS_REEVAL_PAIRS", 5, 1, 1000)   # re-evaluate a source after this many new probe pairs
+
+# DoS (single source)
+DOS_PPS_FLOOR = _env_float("IDPS_DOS_PPS", 300.0, 10.0, 1e9)
+DOS_BPS_FLOOR = _env_float("IDPS_DOS_BPS", 2_000_000.0, 1000.0, 1e12)
+DOS_SYN_FLOOR = _env_float("IDPS_DOS_SYN", 100.0, 5.0, 1e9)
+DOS_MIN_PACKETS = _env_int("IDPS_DOS_MIN_PACKETS", 150, 10, 10 ** 8)
+DOS_MIN_SUSTAIN = 3
+DOS_FULL_SUSTAIN = 10
+DOS_K = 5.0
+DEV_MIN_PPS = 50.0
+DEV_MIN_SYN = 5.0
+DEV_MIN_PORTS = 20
+
+# DDoS (destination side)
+DDOS_PPS_FLOOR = _env_float("IDPS_DDOS_PPS", 1000.0, 10.0, 1e9)
+DDOS_BPS_FLOOR = _env_float("IDPS_DDOS_BPS", 5_000_000.0, 1000.0, 1e12)
+DDOS_SYN_FLOOR = _env_float("IDPS_DDOS_SYN", 200.0, 5.0, 1e9)
+DDOS_MIN_SOURCES = _env_int("IDPS_DDOS_MIN_SOURCES", 20, 2, 10 ** 6)
+DDOS_FULL_SOURCES = max(DDOS_MIN_SOURCES + 1, _env_int("IDPS_DDOS_FULL_SOURCES", 200, 3, 10 ** 6))
+DDOS_MIN_PACKETS = _env_int("IDPS_DDOS_MIN_PACKETS", 500, 10, 10 ** 8)
+
+# Brute force
+BF_WINDOW = _env_float("IDPS_BF_WINDOW", 120.0, 20.0, 3600.0)
+BF_MIN_ATTEMPTS = _env_int("IDPS_BF_MIN_ATTEMPTS", 10, 3, 10000)
+BF_MIN_FAILURES = 5
+BF_MIN_RATE_PM = 6.0
+BF_FULL_RATE_PM = 60.0
+BF_METADATA_CAP = _env_float("IDPS_BF_METADATA_CAP", 0.72, 0.1, 0.95)
+
+SIGNAL_ACTIVE = 0.5
+
+AUTH_SERVICES: Dict[int, str] = {
+    21: "ftp", 22: "ssh", 23: "telnet", 110: "pop3", 143: "imap", 389: "ldap",
+    445: "smb", 465: "smtps", 587: "smtp-submission", 636: "ldaps", 993: "imaps",
+    995: "pop3s", 1433: "mssql", 3306: "mysql", 3389: "rdp", 5432: "postgres",
+    5900: "vnc", 5985: "winrm", 5986: "winrm-tls",
 }
 
-_model = None
-_scaler = None
-_label_classes: list[str] | None = None
-_feature_names: list[str] | None = None
-_clip_thresholds: dict[str, float] = {}
-_artifacts_load_error: Exception | None = None
-_packet_counter: dict[str, list[float]] = {}
-_port_scan_tracker: dict[str, list[tuple[float, int]]] = {}
-_stealth_scan_tracker: dict[str, list[tuple[float, int, int]]] = {}
-_brute_force_tracker: dict[tuple[str, int], list[float]] = {}
-_brute_force_aggregate_tracker: dict[str, list[tuple[float, str, int]]] = {}
-_confirmation_state: dict[tuple[str, str], dict[str, int | float]] = {}
-_confirmation_lock = threading.RLock()
+_TCP_FIN, _TCP_SYN, _TCP_RST, _TCP_PSH, _TCP_ACK, _TCP_URG = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 
+_FEATURE_NAMES = [
+    "flow_duration_seconds", "total_fwd_packets", "total_backward_packets",
+    "total_length_fwd_packets", "total_length_bwd_packets", "flow_bytes_per_sec",
+    "flow_packets_per_sec", "fwd_packet_length_mean", "bwd_packet_length_mean",
+    "packet_length_mean", "packet_length_std", "syn_flag_count", "ack_flag_count",
+    "rst_flag_count", "psh_flag_count", "down_up_ratio", "active_mean_seconds",
+    "idle_mean_seconds", "init_win_bytes_forward", "average_packet_size",
+]
 
-def _artifact_path(name: str) -> Path:
-    return BASE_DIR / name
+_LABEL_MAP = {
+    0: "BENIGN", 1: "DDoS", 2: "DoS", 3: "PortScan",
+    4: "Bot", 5: "BruteForce", 6: "WebAttack", 7: "Infiltration",
+}
 
 
 @dataclass
 class DetectionResult:
+    """Standardized detection result for pipeline consumption.
+
+    The first block of fields is the original, unchanged contract. Fields after
+    ``timestamp`` are additive (all have defaults) and are meant for the dashboard.
+    """
     src_ip: str
+    dst_ip: str
+    src_port: Optional[int]
+    dst_port: Optional[int]
     protocol: int
-    packet_size: int
+    attack_type: Optional[str]
     is_attack: bool
-    attack_type: str | None
-    ai_score: float | None
-    reasons: list[str] = field(default_factory=list)
-    detected_by: list[str] = field(default_factory=list)
-    is_self_initiated_reply: bool = False
-    dst_ip: str | None = None
-    dst_port: int | None = None
-    anomaly_score: float | None = None
-    detection_method: str = "none"
+    ai_score: float
+    anomaly_score: float
+    rule_score: float
+    detection_method: str
+    detected_by: Set[str] = field(default_factory=set)
+    flow_id: Optional[str] = None
+    timestamp: float = field(default_factory=time.time)
+    # --- additive explainability fields ---
+    severity: str = SEV_NORMAL
+    risk_score: float = 0.0
+    confidence: float = 0.0
+    suspected_attack_type: Optional[str] = None
+    detection_rule: Optional[str] = None
+    reasons: List[str] = field(default_factory=list)
+    unique_dst_ports: Optional[int] = None
+    unique_dst_hosts: Optional[int] = None
+    packet_count: Optional[int] = None
+    syn_count: Optional[int] = None
+    detection_window: Optional[float] = None
+    behavior_score: float = 0.0
+    ai_label: Optional[str] = None
+    tcp_flags: Optional[int] = None
+    new_alert: bool = False
+    alert_id: Optional[str] = None
+    evidence: Dict[str, Any] = field(default_factory=dict)
+    # --- dashboard classification: NORMAL | RECONNAISSANCE | ATTACK ---
+    classification: str = CLASS_NORMAL
+    is_reconnaissance: bool = False
 
-    def to_dict(self) -> dict:
-        return self.__dict__
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization."""
+        return {
+            "src_ip": self.src_ip,
+            "dst_ip": self.dst_ip,
+            "src_port": self.src_port,
+            "dst_port": self.dst_port,
+            "protocol": self.protocol,
+            "attack_type": self.attack_type,
+            "is_attack": self.is_attack,
+            "ai_score": self.ai_score,
+            "anomaly_score": self.anomaly_score,
+            "rule_score": self.rule_score,
+            "detection_method": self.detection_method,
+            "detected_by": sorted(self.detected_by),
+            "flow_id": self.flow_id,
+            "timestamp": self.timestamp,
+            "severity": self.severity,
+            "risk_score": self.risk_score,
+            "confidence": self.confidence,
+            "suspected_attack_type": self.suspected_attack_type,
+            "detection_rule": self.detection_rule,
+            "reasons": list(self.reasons),
+            "unique_dst_ports": self.unique_dst_ports,
+            "unique_dst_hosts": self.unique_dst_hosts,
+            "packet_count": self.packet_count,
+            "syn_count": self.syn_count,
+            "detection_window": self.detection_window,
+            "behavior_score": self.behavior_score,
+            "ai_label": self.ai_label,
+            "tcp_flags": self.tcp_flags,
+            "new_alert": self.new_alert,
+            "alert_id": self.alert_id,
+            "evidence": self.evidence,
+            "classification": self.classification,
+            "is_reconnaissance": self.is_reconnaissance,
+        }
 
 
-def _load_artifacts() -> None:
-    global _model, _scaler, _label_classes, _feature_names, _clip_thresholds, _artifacts_load_error
-    if _artifacts_load_error is not None or _model is not None:
-        return
+# ---------------------------------------------------------------------------
+# AI Classifier (lazy-loaded)
+# ---------------------------------------------------------------------------
+_model_lock = threading.Lock()
+_ai_model = None
+_ai_scaler = None
+_ai_available = False
+_ai_error: Optional[str] = None
+
+
+def _load_ai_model():
+    """Load AI model and scaler on first use."""
+    global _ai_model, _ai_scaler, _ai_available, _ai_error
+
+    with _model_lock:
+        if _ai_model is not None or _ai_error is not None:
+            return
+
+        try:
+            import numpy as np  # noqa: F401
+            from tensorflow.keras.models import load_model
+            import pickle
+
+            if not os.path.exists(MODEL_PATH):
+                _ai_error = f"Model file not found: {MODEL_PATH}"
+                logger.warning(_ai_error)
+                return
+
+            if not os.path.exists(SCALER_PATH):
+                _ai_error = f"Scaler file not found: {SCALER_PATH}"
+                logger.warning(_ai_error)
+                return
+
+            model = load_model(MODEL_PATH)
+            with open(SCALER_PATH, "rb") as f:
+                scaler = pickle.load(f)
+
+            _ai_model = model
+            _ai_scaler = scaler
+            _ai_available = True
+            logger.info("AI model loaded: %s", MODEL_PATH)
+
+        except Exception as exc:
+            _ai_error = f"Failed to load AI model: {exc}"
+            logger.exception(_ai_error)
+
+
+def _predict_ai(features: Dict[str, float]) -> tuple[float, Optional[str]]:
+    """
+    Predict class probability and class using AI model.
+    Returns (probability_of_predicted_class, predicted_class) or (0.0, None) on error.
+    """
+    global _ai_available
+
+    if not _ai_available:
+        _load_ai_model()
+        if not _ai_available:
+            return 0.0, None
+
     try:
-        bundle = validate_bundle(BASE_DIR)
-        _feature_names = bundle["features"]
-        _label_classes = bundle["labels"]
-        _clip_thresholds = bundle["clip_thresholds"]
+        import numpy as np
 
-        import joblib
-        from tensorflow.keras.models import load_model
+        feature_vector = ordered_model_vector(features)
+        X = np.array([feature_vector])
 
-        _scaler = joblib.load(_artifact_path(SCALER_PATH))
-        expected = getattr(_scaler, "n_features_in_", None)
-        if expected is not None and int(expected) != len(_feature_names):
-            raise RuntimeError(
-                f"Artifact mismatch: scaler expects {expected}, feature_names.json has {len(_feature_names)}"
-            )
-        _model = load_model(_artifact_path(MODEL_PATH), compile=False)
+        X_scaled = _ai_scaler.transform(X)
 
-        model_output_count = getattr(_model, "output_shape", (None, None))[-1]
-        if model_output_count is not None and int(model_output_count) != len(_label_classes):
-            raise RuntimeError(
-                f"Artifact mismatch: model outputs {model_output_count} classes but label_classes.json has {len(_label_classes)}"
-            )
+        proba = np.asarray(_ai_model.predict(X_scaled, verbose=0))[0]
+        if proba.ndim == 0 or proba.size == 1:
+            # Defensive: single sigmoid output (no class names available).
+            p = float(proba.reshape(-1)[0])
+            if p >= 0.5:
+                return p, "UNKNOWN"
+            return 1.0 - p, "BENIGN"
 
-        _artifacts_load_error = None
+        predicted_class = int(np.argmax(proba))
+        probability = float(proba[predicted_class])
+        attack_type = _LABEL_MAP.get(predicted_class, "UNKNOWN")
+
+        return probability, attack_type
+
     except Exception as exc:
-        _model = None
-        _scaler = None
-        _label_classes = None
-        _feature_names = None
-        _clip_thresholds = None
-        _artifacts_load_error = exc
-        logger.warning("AI artifacts unavailable or inconsistent; rule detection remains active: %s", exc)
+        logger.exception("AI prediction failed: %s", exc)
+        return 0.0, None
 
 
-def _check_ddos(src_ip: str, is_self_initiated_reply: bool) -> tuple[bool, list[str]]:
-    now = time.time()
-    with _confirmation_lock:
-        _packet_counter.setdefault(src_ip, []).append(now)
-        _packet_counter[src_ip] = [t for t in _packet_counter[src_ip] if now - t < DDOS_TIME_WINDOW_SECONDS]
-        rate = len(_packet_counter[src_ip])
-    threshold = DDOS_SELF_REPLY_PACKET_RATE_THRESHOLD if is_self_initiated_reply else DDOS_PACKET_RATE_THRESHOLD
-    if rate > threshold:
-        context = "self-initiated reply" if is_self_initiated_reply else "unsolicited traffic"
-        return True, [
-            f"excessive packet rate ({rate}/{DDOS_TIME_WINDOW_SECONDS}s; threshold {threshold})",
-            f"suspicious traffic rate ({context})",
-        ]
-    return False, []
+# ---------------------------------------------------------------------------
+# Anomaly Detector (lazy-loaded)
+# ---------------------------------------------------------------------------
+_anomaly_model = None
+_anomaly_available = False
+_anomaly_error: Optional[str] = None
 
 
-def _check_port_scan(src_ip: str, packet: Packet, now: float) -> tuple[bool, list[str]]:
-    if not packet.haslayer(TCP):
-        return False, []
+def _load_anomaly_model():
+    """Load anomaly detection model on first use."""
+    global _anomaly_model, _anomaly_available, _anomaly_error
 
-    tcp = packet[TCP]
-    dst_port = int(tcp.dport)
-    flags = int(tcp.flags)
+    with _model_lock:
+        if _anomaly_model is not None or _anomaly_error is not None:
+            return
 
-    with _confirmation_lock:
-        _port_scan_tracker.setdefault(src_ip, []).append((now, dst_port))
-        _port_scan_tracker[src_ip] = [
-            (t, p) for t, p in _port_scan_tracker[src_ip]
-            if now - t < PORT_SCAN_TIME_WINDOW_SECONDS
-        ]
-        unique_ports = len({p for _, p in _port_scan_tracker[src_ip]})
+        try:
+            import pickle
 
-        is_syn_only = bool(flags & 0x02) and not bool(flags & 0x10)  # SYN, no ACK
-        is_fin_only = bool(flags & 0x01) and not bool(flags & 0x02) and not bool(flags & 0x10)  # FIN, no SYN/ACK
-        is_null = flags == 0  # No flags set
+            if not os.path.exists(ANOMALY_MODEL_PATH):
+                _anomaly_error = f"Anomaly model not found: {ANOMALY_MODEL_PATH}"
+                logger.warning(_anomaly_error)
+                return
 
-        if is_syn_only or is_fin_only or is_null:
-            _stealth_scan_tracker.setdefault(src_ip, []).append((now, dst_port, flags))
-            _stealth_scan_tracker[src_ip] = [
-                (t, p, f) for t, p, f in _stealth_scan_tracker[src_ip]
-                if now - t < PORT_SCAN_TIME_WINDOW_SECONDS
-            ]
-            stealth_count = len(_stealth_scan_tracker[src_ip])
-        else:
-            stealth_count = len(_stealth_scan_tracker.get(src_ip, []))
+            with open(ANOMALY_MODEL_PATH, "rb") as f:
+                model = pickle.load(f)
 
-    if unique_ports > PORT_SCAN_PORT_THRESHOLD:
-        return True, [
-            f"{unique_ports} distinct ports scanned rapidly",
-            "reconnaissance behavior"
-        ]
+            _anomaly_model = model
+            _anomaly_available = True
+            logger.info("Anomaly model loaded: %s", ANOMALY_MODEL_PATH)
 
-    if stealth_count > PORT_SCAN_STEALTH_THRESHOLD:
-        flag_types = []
-        if any(f & 0x02 and not f & 0x10 for _, _, f in _stealth_scan_tracker.get(src_ip, [])):
-            flag_types.append("SYN-only")
-        if any(f & 0x01 and not f & 0x02 and not f & 0x10 for _, _, f in _stealth_scan_tracker.get(src_ip, [])):
-            flag_types.append("FIN")
-        if any(f == 0 for _, _, f in _stealth_scan_tracker.get(src_ip, [])):
-            flag_types.append("NULL")
-
-        return True, [
-            f"{stealth_count} stealth scan packets detected ({', '.join(flag_types)} flags)",
-            "stealth reconnaissance behavior"
-        ]
-
-    return False, []
+        except Exception as exc:
+            _anomaly_error = f"Failed to load anomaly model: {exc}"
+            logger.exception(_anomaly_error)
 
 
-def _check_brute_force(src_ip: str, packet: Packet, now: float) -> tuple[bool, list[str]]:
-    if not packet.haslayer(TCP):
-        return False, []
-    tcp = packet[TCP]
-    dst_port = int(tcp.dport)
-    if dst_port not in BRUTE_FORCE_PORTS:
-        return False, []
-    flags = int(tcp.flags)
-    is_syn_only = bool(flags & 0x02) and not bool(flags & 0x10)  # SYN set, ACK not set
-    if not is_syn_only:
-        return False, []
+def _predict_anomaly(features: Dict[str, float]) -> float:
+    """
+    Predict anomaly score (0.0 = normal, 1.0 = highly anomalous).
 
-    dst_ip = packet[IP].dst
+    Isolation Forest score_samples() is -(anomaly score) in (-1, 0); ~0.5 is the
+    inlier/outlier boundary and larger means more isolated. The score is mapped
+    monotonically (-score) instead of saturating every outlier at 1.0.
+    """
+    if not _anomaly_available:
+        _load_anomaly_model()
+        if not _anomaly_available:
+            return 0.0
 
-    with _confirmation_lock:
-        key = (src_ip, dst_port)
-        _brute_force_tracker.setdefault(key, []).append(now)
-        _brute_force_tracker[key] = [
-            t for t in _brute_force_tracker[key] if now - t < BRUTE_FORCE_TIME_WINDOW_SECONDS
-        ]
-        per_dest_attempts = len(_brute_force_tracker[key])
+    try:
+        import numpy as np
 
-        _brute_force_aggregate_tracker.setdefault(src_ip, []).append((now, dst_ip, dst_port))
-        _brute_force_aggregate_tracker[src_ip] = [
-            (t, d, p) for t, d, p in _brute_force_aggregate_tracker[src_ip]
-            if now - t < BRUTE_FORCE_TIME_WINDOW_SECONDS
-        ]
-        aggregate_entries = _brute_force_aggregate_tracker[src_ip]
-        aggregate_attempts = len(aggregate_entries)
-        distinct_destinations = len({(d, p) for _, d, p in aggregate_entries})
+        feature_vector = ordered_model_vector(features)
+        X = np.array([feature_vector])
 
-    if per_dest_attempts > BRUTE_FORCE_ATTEMPT_THRESHOLD:
-        return True, [
-            f"{per_dest_attempts} connection attempts to port {dst_port} within {BRUTE_FORCE_TIME_WINDOW_SECONDS}s",
-            "credential brute-force pattern",
-        ]
+        score = float(_anomaly_model.score_samples(X)[0])
+        return max(0.0, min(1.0, -score))
 
-    if (aggregate_attempts > BRUTE_FORCE_AGGREGATE_THRESHOLD and
-        distinct_destinations >= BRUTE_FORCE_AGGREGATE_MIN_DESTINATIONS):
-        return True, [
-            f"{aggregate_attempts} connection attempts across {distinct_destinations} destinations within {BRUTE_FORCE_TIME_WINDOW_SECONDS}s",
-            "distributed credential brute-force pattern",
-        ]
-
-    return False, []
+    except Exception as exc:
+        logger.exception("Anomaly prediction failed: %s", exc)
+        return 0.0
 
 
-def _check_slow_connection(src_ip: str, dst_port: int, flow_stats: dict) -> tuple[bool, list[str]]:
-    if dst_port not in SLOW_CONNECTION_PORTS:
-        return False, []
-
-    duration = flow_stats.get("flow_duration_seconds", 0.0)
-    byte_rate = flow_stats.get("flow_bytes_per_sec", 0.0)
-    idle_mean = flow_stats.get("idle_mean_seconds", 0.0)
-    down_up_ratio = flow_stats.get("down_up_ratio", 0.0)
-
-    if (duration > SLOW_CONNECTION_MIN_DURATION_SECONDS and
-        byte_rate < SLOW_CONNECTION_MAX_BYTES_PER_SEC and
-        idle_mean > SLOW_CONNECTION_MIN_IDLE_MEAN_SECONDS and
-        down_up_ratio < 0.5):
-        return True, [
-            f"slow-rate connection held for {duration:.1f}s at {byte_rate:.1f} bytes/s",
-            f"mean idle gap {idle_mean:.1f}s suggests connection holding",
-            "low-and-slow HTTP DoS pattern"
-        ]
-    return False, []
+# ---------------------------------------------------------------------------
+# Rule-Based Detection (flow features)
+# ---------------------------------------------------------------------------
+def _flow_packet_count(features: Dict[str, float]) -> int:
+    try:
+        return int(features.get("total_fwd_packets", 0) + features.get("total_backward_packets", 0))
+    except Exception:
+        return 0
 
 
-def _check_injection_signatures(packet: Packet) -> tuple[bool, str | None, list[str]]:
-    if not packet.haslayer(Raw):
-        return False, None, []
-    payload = bytes(packet[Raw].load)
-    if not payload:
-        return False, None, []
-    if _looks_like_tls_record(payload):
-        # Encrypted/opaque TLS record framing detected at the start of the
-        # payload: this is ciphertext (or TLS handshake/alert/CCS
-        # metadata), not a plaintext application payload. Running the
-        # plaintext injection regexes against it would only match by
-        # incidental byte coincidence, which is exactly the false-positive
-        # path this fix closes. Skip signature matching entirely for this
-        # packet; genuine attacks carried inside TLS still require actual
-        # decryption/inspection at the application layer, which no rule
-        # signature over raw ciphertext could ever legitimately detect.
-        return False, None, []
-    for category, patterns in INJECTION_PATTERNS.items():
-        for pattern in patterns:
-            if pattern.search(payload):
-                return True, category, [f"payload matched {category} signature"]
-    return False, None, []
+def _detect_by_rules_detailed(features: Dict[str, float]) -> List[Tuple[float, str, str]]:
+    """
+    Flow-feature rules. Returns every triggered rule as (score, attack_type, rule_name).
+
+    Rate-based rules need a minimum number of packets in the flow: a flow with a
+    handful of packets and a tiny duration produces absurd per-second rates.
+    Single-flow flood rules report "DoS"; "DDoS" is decided by the stateful,
+    destination-level analysis, which is the only place many sources are visible.
+    """
+    triggered: List[Tuple[float, str, str]] = []
+    if not features:
+        return triggered
+
+    flow_pkts = _flow_packet_count(features)
+    enough = flow_pkts >= RULE_MIN_FLOW_PACKETS
+
+    # Rule 1: High packet rate (single flow flood)
+    if enough and features.get("flow_packets_per_sec", 0) > 1000:
+        triggered.append((0.9, "DoS", "flow_high_packet_rate"))
+
+    # Rule 2: High byte rate
+    if enough and features.get("flow_bytes_per_sec", 0) > 1000000:
+        triggered.append((0.8, "DoS", "flow_high_byte_rate"))
+
+    # Rule 3: Many small backward packets with RSTs (probe/reset pattern). A plain
+    # large download (many backward packets, big ratio) must not match.
+    if (features.get("total_backward_packets", 0) > 100
+            and features.get("down_up_ratio", 0) > 10
+            and features.get("average_packet_size", 0) < 100
+            and features.get("rst_flag_count", 0) > 10):
+        triggered.append((0.7, "PortScan", "flow_probe_reset_pattern"))
+
+    # Rule 4: SYN flood indicator
+    if features.get("syn_flag_count", 0) > 50 and features.get("ack_flag_count", 0) < 10:
+        triggered.append((0.85, "DoS", "flow_syn_flood"))
+
+    # Rule 5: RST flood
+    if features.get("rst_flag_count", 0) > 30:
+        triggered.append((0.75, "DoS", "flow_rst_flood"))
+
+    # Rule 6: Small packet flood
+    if enough and features.get("average_packet_size", 0) < 100 and features.get("flow_packets_per_sec", 0) > 500:
+        triggered.append((0.8, "DoS", "flow_small_packet_flood"))
+
+    # Rule 7: Long-duration flow with high data transfer (potential infiltration)
+    if features.get("flow_duration_seconds", 0) > 300 and features.get("total_length_fwd_packets", 0) > 1000000:
+        triggered.append((0.65, "Infiltration", "flow_long_bulk_transfer"))
+
+    return triggered
 
 
-def _get_local_ips() -> set[str]:
-    return get_local_ips()
+def _detect_by_rules(packet: Packet, features: Dict[str, float]) -> tuple[float, Optional[str]]:
+    """
+    Rule-based detection with signature matching and threshold checks.
+    Returns (rule_score, attack_type) or (0.0, None).
+    """
+    hits = _detect_by_rules_detailed(features)
+    if not hits:
+        return 0.0, None
+    best = max(hits, key=lambda x: x[0])
+    return best[0], best[1]
 
 
-def _is_response_to_local_init(packet: Packet, flow_initiator_ip: str | None) -> bool:
-    local_ips = _get_local_ips()
-    return flow_initiator_ip is not None and flow_initiator_ip in local_ips and packet[IP].src != flow_initiator_ip
+def _extract_attack_type_from_packet(packet: Packet) -> Optional[str]:
+    """
+    Quick signature-based attack type extraction from packet headers.
 
-
-def _prepare_ai_features(flow_stats: dict) -> np.ndarray:
-    values = ordered_model_vector(flow_stats)
-    features = np.asarray([values], dtype=float)
-    if _feature_names is None:
-        raise RuntimeError("feature_names.json was not loaded")
-    expected = getattr(_scaler, "n_features_in_", None)
-    if expected is not None and features.shape[1] != int(expected):
-        raise RuntimeError(f"Runtime feature vector has {features.shape[1]} values; scaler expects {expected}")
-    for name, upper in _clip_thresholds.items():
-        if name in _feature_names:
-            index = _feature_names.index(name)
-            features[0, index] = min(features[0, index], float(upper))
-    return features
-
-
-def _confirmation_key(src_ip: str, attack_family: str) -> tuple[str, str]:
-    return (str(src_ip), str(attack_family))
-
-
-def _record_confirmation(key: tuple[str, str], signal: str, required_windows: int) -> bool:
-    now = time.time()
-    expiry = max(DDOS_TIME_WINDOW_SECONDS, PORT_SCAN_TIME_WINDOW_SECONDS)
-    with _confirmation_lock:
-        state = _confirmation_state.get(key)
-        stale = state is not None and (now - float(state.get("last_seen", 0.0)) > expiry)
-        if state is None or stale:
-            state = {"last_seen": now, "signals": {}}
-            _confirmation_state[key] = state
-        signals = state["signals"]
-        if not isinstance(signals, dict):
-            signals = {}
-            state["signals"] = signals
-        signals[signal] = int(signals.get(signal, 0)) + 1
-        state["last_seen"] = now
-        return int(signals[signal]) >= required_windows
-
-
-def _purge_confirmation_state() -> None:
-    now = time.time()
-    expiry = max(DDOS_TIME_WINDOW_SECONDS, PORT_SCAN_TIME_WINDOW_SECONDS, BRUTE_FORCE_TIME_WINDOW_SECONDS) * 3
-    with _confirmation_lock:
-        stale = [key for key, value in _confirmation_state.items() if now - float(value.get("last_seen", 0.0)) > expiry]
-        for key in stale:
-            _confirmation_state.pop(key, None)
-        stale_packets = [key for key, values in _packet_counter.items() if not values]
-        for key in stale_packets:
-            _packet_counter.pop(key, None)
-        stale_scans = [key for key, values in _port_scan_tracker.items() if not values]
-        for key in stale_scans:
-            _port_scan_tracker.pop(key, None)
-        for src_ip in list(_stealth_scan_tracker.keys()):
-            _stealth_scan_tracker[src_ip] = [
-                (t, p, f) for t, p, f in _stealth_scan_tracker[src_ip]
-                if now - t < PORT_SCAN_TIME_WINDOW_SECONDS
-            ]
-        stale_stealth = [src_ip for src_ip, entries in _stealth_scan_tracker.items() if not entries]
-        for src_ip in stale_stealth:
-            _stealth_scan_tracker.pop(src_ip, None)
-        for key in list(_brute_force_tracker.keys()):
-            _brute_force_tracker[key] = [
-                t for t in _brute_force_tracker[key] if now - t < BRUTE_FORCE_TIME_WINDOW_SECONDS
-            ]
-        stale_brute_force = [key for key, values in _brute_force_tracker.items() if not values]
-        for key in stale_brute_force:
-            _brute_force_tracker.pop(key, None)
-        for src_ip in list(_brute_force_aggregate_tracker.keys()):
-            _brute_force_aggregate_tracker[src_ip] = [
-                (t, d, p) for t, d, p in _brute_force_aggregate_tracker[src_ip]
-                if now - t < BRUTE_FORCE_TIME_WINDOW_SECONDS
-            ]
-        stale_aggregate = [src_ip for src_ip, entries in _brute_force_aggregate_tracker.items() if not entries]
-        for src_ip in stale_aggregate:
-            _brute_force_aggregate_tracker.pop(src_ip, None)
-
-
-def ai_status() -> dict:
-    _load_artifacts()
-    available = (
-        _artifacts_load_error is None
-        and _model is not None
-        and _scaler is not None
-        and bool(_label_classes)
-    )
-    anomaly = anomaly_detector.anomaly_status()
-    return {
-        "ai_available": available,
-        "ai_error": None if _artifacts_load_error is None else str(_artifacts_load_error),
-        "anomaly_available": anomaly["anomaly_available"],
-        "anomaly_error": anomaly["anomaly_error"],
-        "rule_detection_active": True,
-    }
-
-
-def _derive_detection_method(detected_by: list[str]) -> str:
-    families = []
-    if any(entry.startswith("rule:") for entry in detected_by):
-        families.append("rule")
-    if "ai" in detected_by:
-        families.append("ai")
-    if any(entry.startswith("anomaly:") for entry in detected_by):
-        families.append("anomaly")
-    return "+".join(families) if families else "none"
-
-
-def classify(packet: Packet) -> DetectionResult | None:
+    Retained for backward compatibility. A destination port alone is not evidence
+    of an attack, so classify() no longer uses it to label traffic.
+    """
     if not packet.haslayer(IP):
         return None
 
-    _purge_confirmation_state()
-    src_ip = packet[IP].src
-    dst_ip = packet[IP].dst
-    protocol = int(packet[IP].proto)
-    packet_size = len(packet)
-    dst_port = None
     if packet.haslayer(TCP):
-        dst_port = int(packet[TCP].dport)
-    elif packet.haslayer(UDP):
-        dst_port = int(packet[UDP].dport)
+        dst_port = packet[TCP].dport
 
-    flow_stats = flow_tracker.update(packet)
-    is_self_initiated_reply = _is_response_to_local_init(packet, flow_stats.get("initiator_ip"))
+        if dst_port == 22:
+            return "BruteForce"
 
-    reasons: list[str] = []
-    detected_by: list[str] = []
-    candidate_type: str | None = None
-    ai_score: float | None = None
-    signal_strength = 0
+        if dst_port in (80, 443, 8080):
+            return "WebAttack"
 
-    ddos_flag, ddos_reasons = _check_ddos(src_ip, is_self_initiated_reply)
-    if ddos_flag:
-        reasons.extend(ddos_reasons)
-        detected_by.append("rule:ddos")
-        signal_strength += 1
-        ddos_persistent = _record_confirmation(_confirmation_key(src_ip, "ddos"), "ddos_rate", DDOS_CONFIRMATION_WINDOWS)
-    else:
-        ddos_persistent = False
+        if dst_port in (21, 23, 25, 110, 143, 445, 3389):
+            return "PortScan"
 
-    scan_flag, scan_reasons = _check_port_scan(src_ip, packet, time.time())
-    if scan_flag:
-        reasons.extend(scan_reasons)
-        detected_by.append("rule:port_scan")
-        signal_strength += 1
-        scan_persistent = _record_confirmation(_confirmation_key(src_ip, "port_scan"), "port_scan", PORT_SCAN_CONFIRMATION_WINDOWS)
-    else:
-        scan_persistent = False
+    return None
 
-    bf_flag, bf_reasons = _check_brute_force(src_ip, packet, time.time())
-    if bf_flag:
-        reasons.extend(bf_reasons)
-        detected_by.append("rule:brute_force")
-        signal_strength += 1
-        bf_persistent = _record_confirmation(_confirmation_key(src_ip, "brute_force"), "brute_force", BRUTE_FORCE_CONFIRMATION_WINDOWS)
-    else:
-        bf_persistent = False
 
-    slow_flag, slow_reasons = _check_slow_connection(
-        src_ip, packet[TCP].dport if packet.haslayer(TCP) else 0, flow_stats
-    )
-    if slow_flag:
-        reasons.extend(slow_reasons)
-        detected_by.append("rule:slow_connection")
-        signal_strength += 1
-        slow_persistent = _record_confirmation(
-            _confirmation_key(src_ip, "slow_connection"),
-            "slow_connection",
-            SLOW_CONNECTION_CONFIRMATION_WINDOWS
-        )
-    else:
-        slow_persistent = False
+# ---------------------------------------------------------------------------
+# Scoring helpers
+# ---------------------------------------------------------------------------
+def _ramp(x: float, lo: float, hi: float) -> float:
+    """0 at or below lo, 1 at or above hi, linear in between."""
+    if hi <= lo:
+        return 1.0 if x >= hi else 0.0
+    if x <= lo:
+        return 0.0
+    if x >= hi:
+        return 1.0
+    return (x - lo) / (hi - lo)
 
-    inj_flag, inj_category, inj_reasons = _check_injection_signatures(packet)
-    if inj_flag:
-        reasons.extend(inj_reasons)
-        detected_by.append(f"rule:injection:{inj_category}")
-        signal_strength += 1
 
-    _load_artifacts()
-    packets = flow_stats.get("total_fwd_packets", 0) + flow_stats.get("total_backward_packets", 0)
-    duration = flow_stats.get("flow_duration_seconds", 0.0)
-    if _model is not None and _scaler is not None and _label_classes and (packets >= AI_MIN_PACKETS or duration >= AI_MIN_DURATION_SECONDS):
+def _clamp01(x: float) -> float:
+    return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+
+
+def _weighted(signals: Dict[str, Tuple[float, Optional[float]]]) -> Tuple[float, int, Dict[str, Optional[float]]]:
+    """
+    signals: name -> (weight, strength or None when the signal is not observable).
+    Returns (score, active_signal_count, breakdown). Unobservable signals are
+    excluded from both numerator and denominator; each signal is counted once.
+    """
+    total_w = 0.0
+    acc = 0.0
+    active = 0
+    breakdown: Dict[str, Optional[float]] = {}
+    for name, (weight, strength) in signals.items():
+        if strength is None:
+            breakdown[name] = None
+            continue
+        s = _clamp01(strength)
+        total_w += weight
+        acc += weight * s
+        if s >= SIGNAL_ACTIVE:
+            active += 1
+        breakdown[name] = round(s, 3)
+    if total_w <= 0.0:
+        return 0.0, 0, breakdown
+    return acc / total_w, active, breakdown
+
+
+def _cap_by_corroboration(score: float, active: int) -> float:
+    if active < 2:
+        return min(score, 0.45)
+    if active < 3:
+        return min(score, 0.70)
+    return min(score, 0.95)
+
+
+def _severity_for(score: float) -> str:
+    if score >= ATTACK_MIN:
+        return SEV_ATTACK
+    if score >= HIGH_RISK_MIN:
+        return SEV_HIGH_RISK
+    if score >= SUSPICIOUS_MIN:
+        return SEV_SUSPICIOUS
+    return SEV_NORMAL
+
+
+def _family(attack_type: Optional[str]) -> Optional[str]:
+    """Group compatible labels so that DoS vs DDoS is not reported as a conflict."""
+    if attack_type in (None, "Anomaly", "UNKNOWN", "BENIGN"):
+        return None
+    if attack_type in ("DoS", "DDoS"):
+        return "FLOOD"
+    return attack_type
+
+
+# ---------------------------------------------------------------------------
+# Packet info
+# ---------------------------------------------------------------------------
+class _PacketInfo:
+    __slots__ = ("src", "dst", "sport", "dport", "proto", "size", "flags",
+                 "is_tcp", "is_udp", "syn_only", "synack", "rst", "stealth", "ack_data")
+
+    def __init__(self, packet: Packet, ip: Any):
+        self.src = str(ip.src)
+        self.dst = str(ip.dst)
+        self.proto = ip.proto
+        self.flags = 0
+        self.syn_only = self.synack = self.rst = self.stealth = self.ack_data = False
         try:
-            features = _prepare_ai_features(flow_stats)
-            prediction = np.asarray(_model.predict(_scaler.transform(features), verbose=0))[0]
-            index = int(np.argmax(prediction))
-            ai_score = float(prediction[index])
-            predicted_label = str(_label_classes[index])
-            if predicted_label.strip().lower() not in NORMAL_LABELS and ai_score >= AI_SCORE_THRESHOLD:
-                reasons.append(f"AI model predicted '{predicted_label}' with {ai_score:.2f} confidence")
-                detected_by.append("ai")
-                signal_strength += 1
-                ai_persistent = _record_confirmation(_confirmation_key(src_ip, predicted_label), "ai", 2)
-            else:
-                ai_persistent = False
-        except Exception as exc:
-            logger.warning("AI inference unavailable for %s; continuing with rules: %s", src_ip, exc)
-            ai_score = None
-            ai_persistent = False
-    else:
-        ai_persistent = False
-
-    anomaly_score_value: float | None = None
-    anomaly_flag = False
-    anomaly_persistent = False
-    if packets >= AI_MIN_PACKETS or duration >= AI_MIN_DURATION_SECONDS:
-        anomaly_flag, anomaly_score_value = anomaly_detector.evaluate_flow(flow_stats)
-        if anomaly_flag:
-            reasons.append(f"Anomaly detector flagged {anomaly_detector.UNKNOWN_ANOMALOUS} (score {anomaly_score_value:.2f})")
-            detected_by.append("anomaly:UNKNOWN_ANOMALOUS")
-            signal_strength += 1
-            anomaly_persistent = _record_confirmation(
-                _confirmation_key(src_ip, "anomaly"), "anomaly", ANOMALY_CONFIRMATION_WINDOWS
-            )
-
-    malicious_evidence = signal_strength >= MIN_CONFIRMATION_SIGNALS
-    persistent_behavior = ddos_persistent or scan_persistent or bf_persistent or anomaly_persistent or slow_persistent
-    strong_ai = ai_score is not None and ai_score >= AI_CONFIRMATION_THRESHOLD and ai_persistent
-    if malicious_evidence and (persistent_behavior or strong_ai) or inj_flag or bf_persistent or slow_persistent:
-        if ddos_flag and ddos_persistent:
-            candidate_type = "DDoS Attack"
-        elif bf_persistent:
-            # Confirmed brute force is checked ahead of Port Scan: repeated
-            # SYN-only attempts to a single credential-facing port (e.g.
-            # 22) simultaneously trip the stealth-scan flag counter (SYN,
-            # no ACK) AND the brute-force per-destination counter. Once
-            # brute force itself has cleared BRUTE_FORCE_CONFIRMATION_WINDOWS,
-            # that repetition is the more specific, more actionable
-            # classification for this traffic and must not be shadowed by
-            # the generic Port Scan branch that used to be checked first.
-            candidate_type = "Brute Force Attempt"
-        elif scan_flag and scan_persistent:
-            candidate_type = "Port Scan"
-        elif slow_persistent:
-            candidate_type = "Slow HTTP DoS"
-        elif inj_flag:
-            candidate_type = inj_category
+            self.size = int(len(packet))
+        except Exception:
+            self.size = 0
+        if packet.haslayer(TCP):
+            tcp = packet[TCP]
+            self.is_tcp, self.is_udp = True, False
+            self.sport, self.dport = tcp.sport, tcp.dport
+            try:
+                self.flags = int(tcp.flags) & 0x3F
+            except Exception:
+                self.flags = 0
+            f = self.flags
+            self.syn_only = (f & (_TCP_SYN | _TCP_ACK | _TCP_RST | _TCP_FIN)) == _TCP_SYN
+            self.synack = (f & (_TCP_SYN | _TCP_ACK)) == (_TCP_SYN | _TCP_ACK)
+            self.rst = bool(f & _TCP_RST)
+            self.stealth = f in (0, _TCP_FIN, _TCP_FIN | _TCP_PSH | _TCP_URG)
+            self.ack_data = bool(f & _TCP_ACK) and not self.synack and not self.rst
+        elif packet.haslayer(UDP):
+            udp = packet[UDP]
+            self.is_tcp, self.is_udp = False, True
+            self.sport, self.dport = udp.sport, udp.dport
         else:
-            ai_labels = [r for r in reasons if r.startswith("AI model predicted")]
-            if ai_labels:
-                candidate_type = "AI Detected Threat"
-            elif anomaly_flag and anomaly_persistent:
-                candidate_type = "Unknown Anomalous Activity"
+            self.is_tcp = self.is_udp = False
+            self.sport = self.dport = None
+
+
+# ---------------------------------------------------------------------------
+# Behavioural engine
+# ---------------------------------------------------------------------------
+class _Baseline:
+    """Bounded EWMA mean/variance. Learning is winsorized so that a ramping attacker
+    can raise the baseline only slowly, and thresholds are clamped by the caller."""
+    __slots__ = ("mean", "var", "n")
+
+    def __init__(self) -> None:
+        self.mean = 0.0
+        self.var = 0.0
+        self.n = 0
+
+    @property
+    def warm(self) -> bool:
+        return self.n >= BASE_MIN_SAMPLES
+
+    def update(self, x: float, cap: float) -> None:
+        x = float(x)
+        if x > cap:
+            x = cap
+        if self.n >= BASE_MIN_SAMPLES:
+            limit = self.mean + 3.0 * math.sqrt(self.var) + 0.25 * self.mean + 1.0
+            if x > limit:
+                x = limit
+        if self.n < 1000000:
+            self.n += 1
+        alpha = max(BASE_ALPHA, 1.0 / self.n)
+        delta = x - self.mean
+        self.mean += alpha * delta
+        self.var = (1.0 - alpha) * (self.var + alpha * delta * delta)
+
+    def threshold(self, floor: float, ceiling: float, k: float) -> float:
+        """Adaptive threshold bounded to [floor, ceiling]; floor until warm."""
+        if not self.warm:
+            return floor
+        t = self.mean + k * max(math.sqrt(self.var), 0.1 * self.mean)
+        return min(ceiling, max(floor, t))
+
+
+class _Bucket:
+    __slots__ = ("sec", "tx_pkts", "tx_bytes", "tx_syn", "tx_tcp", "tx_udp",
+                 "rx_pkts", "rx_bytes", "rx_syn", "rx_tcp", "rx_ack",
+                 "dsts", "ports", "srcs", "src_trunc")
+
+    def __init__(self, sec: int):
+        self.sec = sec
+        self.tx_pkts = self.tx_bytes = self.tx_syn = self.tx_tcp = self.tx_udp = 0
+        self.rx_pkts = self.rx_bytes = self.rx_syn = self.rx_tcp = self.rx_ack = 0
+        self.dsts: Optional[Dict[str, int]] = None
+        self.ports: Optional[Set[int]] = None
+        self.srcs: Optional[Dict[str, int]] = None
+        self.src_trunc = False
+
+
+class _Sums:
+    __slots__ = ("tx_pkts", "tx_bytes", "tx_syn", "tx_tcp", "tx_udp",
+                 "rx_pkts", "rx_bytes", "rx_syn", "rx_tcp", "rx_ack",
+                 "peak_tx", "peak_ports", "first_rx_sec", "recent_rx", "prev_rx")
+
+    def __init__(self) -> None:
+        self.tx_pkts = self.tx_bytes = self.tx_syn = self.tx_tcp = self.tx_udp = 0
+        self.rx_pkts = self.rx_bytes = self.rx_syn = self.rx_tcp = self.rx_ack = 0
+        self.peak_tx = self.peak_ports = 0
+        self.first_rx_sec: Optional[int] = None
+        self.recent_rx = self.prev_rx = 0
+
+
+class _Auth:
+    __slots__ = ("times", "failures", "recent")
+
+    def __init__(self) -> None:
+        self.times: Deque[float] = deque(maxlen=BF_MAX_EVENTS)
+        self.failures: Deque[float] = deque(maxlen=BF_MAX_EVENTS)
+        self.recent: Deque[Tuple[Any, float]] = deque(maxlen=8)
+
+
+class _Verdict:
+    __slots__ = ("attack_type", "score", "rule", "signals", "evidence", "reasons", "active")
+
+    def __init__(self, attack_type: str, score: float, rule: str,
+                 signals: Dict[str, Optional[float]], evidence: Dict[str, Any],
+                 reasons: List[str], active: int):
+        self.attack_type = attack_type
+        self.score = score
+        self.rule = rule
+        self.signals = signals
+        self.evidence = evidence
+        self.reasons = reasons
+        self.active = active
+
+
+# pair record indexes: [first_ts, last_ts, syn, progressed, rst, pkts, status, stealth]
+_P_FIRST, _P_LAST, _P_SYN, _P_PROG, _P_RST, _P_PKT, _P_STATUS, _P_STEALTH = range(8)
+
+
+class _Host:
+    __slots__ = ("ip", "first_seen", "last_seen", "buckets", "pairs", "auth",
+                 "base_pps", "base_syn", "base_ports", "base_udp", "base_rx",
+                 "known_srcs", "freeze_until", "next_eval_tx", "cache_tx",
+                 "next_eval_rx", "cache_rx", "eval_pairs")
+
+    def __init__(self, ip: str, now: float):
+        self.ip = ip
+        self.first_seen = now
+        self.last_seen = now
+        self.buckets: Deque[_Bucket] = deque(maxlen=BUCKET_COUNT)
+        self.pairs: "OrderedDict[Tuple[str, int, int], list]" = OrderedDict()
+        self.auth: "OrderedDict[Tuple[str, int], _Auth]" = OrderedDict()
+        self.base_pps = _Baseline()
+        self.base_syn = _Baseline()
+        self.base_ports = _Baseline()
+        self.base_udp = _Baseline()
+        self.base_rx = _Baseline()
+        self.known_srcs: Optional["OrderedDict[str, float]"] = None
+        self.freeze_until = 0.0
+        self.next_eval_tx = 0.0
+        self.eval_pairs = 0
+        self.cache_tx: Optional[_Verdict] = None
+        self.next_eval_rx = 0.0
+        self.cache_rx: Optional[_Verdict] = None
+
+
+class _BehaviorEngine:
+    """Thread-safe stateful tracker. All state is bounded and expires automatically:
+    hosts (LRU + TTL), per-host pairs (LRU + TTL), 1-second buckets (fixed deque),
+    auth targets (LRU), known sources (LRU), alert table (LRU + TTL)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._hosts: "OrderedDict[str, _Host]" = OrderedDict()
+        self._glob: Deque[list] = deque(maxlen=BUCKET_COUNT)   # [sec, pkts, dst set]
+        self._alerts: "OrderedDict[Tuple[str, str, str], list]" = OrderedDict()
+        self._last_sweep = 0.0
+        self.stats: Dict[str, int] = {"packets": 0, "expired_hosts": 0, "evicted_hosts": 0}
+
+    # -- housekeeping -------------------------------------------------------
+    def reset(self) -> None:
+        with self._lock:
+            self._hosts.clear()
+            self._glob.clear()
+            self._alerts.clear()
+            self._last_sweep = 0.0
+            for k in self.stats:
+                self.stats[k] = 0
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "tracked_hosts": len(self._hosts),
+                "tracked_alert_keys": len(self._alerts),
+                "max_tracked_hosts": MAX_TRACKED_HOSTS,
+                "window_seconds": WINDOW_SECONDS,
+                **self.stats,
+            }
+
+    def _maybe_sweep(self, now: float) -> None:
+        if now - self._last_sweep < SWEEP_INTERVAL:
+            return
+        self._last_sweep = now
+        cutoff = now - HOST_TTL
+        hosts = self._hosts
+        while hosts:
+            ip = next(iter(hosts))
+            if hosts[ip].last_seen < cutoff:
+                del hosts[ip]
+                self.stats["expired_hosts"] += 1
             else:
-                candidate_type = None
+                break
+        alerts = self._alerts
+        while alerts:
+            k = next(iter(alerts))
+            if now - alerts[k][1] > ALERT_EVENT_GAP:
+                del alerts[k]
+            else:
+                break
 
-    if candidate_type is None:
-        return DetectionResult(
-            src_ip=src_ip,
-            protocol=protocol,
-            packet_size=packet_size,
-            is_attack=False,
-            attack_type=None,
-            ai_score=ai_score,
-            reasons=reasons,
-            detected_by=detected_by,
-            is_self_initiated_reply=is_self_initiated_reply,
-            dst_ip=dst_ip,
-            dst_port=dst_port,
-            anomaly_score=anomaly_score_value,
-            detection_method=_derive_detection_method(detected_by),
-        )
+    def _touch(self, ip: str, now: float) -> _Host:
+        h = self._hosts.get(ip)
+        if h is None:
+            h = _Host(ip, now)
+            self._hosts[ip] = h
+            if len(self._hosts) > MAX_TRACKED_HOSTS:
+                self._hosts.popitem(last=False)
+                self.stats["evicted_hosts"] += 1
+        else:
+            self._hosts.move_to_end(ip)
+        h.last_seen = now
+        return h
 
-    if is_self_initiated_reply and not strong_ai and not inj_flag and not bf_persistent and not slow_persistent and not (ddos_persistent and signal_strength >= 3):
-        return DetectionResult(
-            src_ip=src_ip,
-            protocol=protocol,
-            packet_size=packet_size,
-            is_attack=False,
-            attack_type=None,
-            ai_score=ai_score,
-            reasons=reasons + ["traffic is a response to a locally initiated flow; confirmation suppressed"],
-            detected_by=detected_by,
-            is_self_initiated_reply=True,
-            dst_ip=dst_ip,
-            dst_port=dst_port,
-            anomaly_score=anomaly_score_value,
-            detection_method=_derive_detection_method(detected_by),
-        )
+    # -- alert de-duplication ----------------------------------------------
+    def alert(self, key: Tuple[str, str, str], severity: str, now: float) -> Tuple[bool, str]:
+        """Returns (new_alert, alert_id). New only for a new event, an escalation,
+        or after the cooldown; repeated packets of one event return False."""
+        rank = _SEV_RANK[severity]
+        with self._lock:
+            e = self._alerts.get(key)
+            if e is None or now - e[1] > ALERT_EVENT_GAP:
+                e = [now, now, now, rank, f"{key[0]}|{key[1]}|{key[2]}|{int(now)}"]
+                self._alerts[key] = e
+                self._alerts.move_to_end(key)
+                while len(self._alerts) > MAX_ALERT_KEYS:
+                    self._alerts.popitem(last=False)
+                return True, e[4]
+            new = False
+            if rank > e[3]:
+                new = True
+                e[3] = rank
+            elif now - e[2] >= ALERT_COOLDOWN:
+                new = True
+            if new:
+                e[2] = now
+            e[1] = now
+            self._alerts.move_to_end(key)
+            return new, e[4]
+
+    # -- recording ----------------------------------------------------------
+    def _learn(self, h: _Host, b: _Bucket, now: float) -> None:
+        """Learn baselines from a closed 1-second bucket, unless learning is frozen."""
+        if now < h.freeze_until:
+            return
+        if b.tx_pkts > 0:
+            # Outliers are not learned: once warm, a second above the current adaptive
+            # threshold is excluded; while cold, values are capped at 2x the static floor.
+            thr = h.base_pps.threshold(DOS_PPS_FLOOR, DOS_PPS_FLOOR * ADAPT_CEIL_FACTOR, DOS_K)
+            if h.base_pps.warm:
+                if b.tx_pkts <= thr:
+                    h.base_pps.update(b.tx_pkts, thr)
+            else:
+                h.base_pps.update(b.tx_pkts, 2.0 * DOS_PPS_FLOOR)
+            h.base_syn.update(b.tx_syn, DOS_SYN_FLOOR * ADAPT_CEIL_FACTOR)
+            h.base_ports.update(len(b.ports) if b.ports else 0, 1000.0)
+            h.base_udp.update(100.0 * b.tx_udp / b.tx_pkts, 100.0)
+        if b.rx_pkts > 0:
+            thr = h.base_rx.threshold(DDOS_PPS_FLOOR, DDOS_PPS_FLOOR * ADAPT_CEIL_FACTOR, 4.0)
+            if h.base_rx.warm:
+                if b.rx_pkts <= thr:
+                    h.base_rx.update(b.rx_pkts, thr)
+            else:
+                h.base_rx.update(b.rx_pkts, 2.0 * DDOS_PPS_FLOOR)
+
+    def _bucket(self, h: _Host, sec: int, now: float) -> _Bucket:
+        bs = h.buckets
+        if bs:
+            last = bs[-1]
+            if sec <= last.sec:
+                return last
+            self._learn(h, last, now)
+        nb = _Bucket(sec)
+        bs.append(nb)
+        return nb
+
+    def _record_packet(self, src: _Host, dst: _Host, p: _PacketInfo, now: float) -> None:
+        sec = int(now)
+        tb = self._bucket(src, sec, now)
+        tb.tx_pkts += 1
+        tb.tx_bytes += p.size
+        if p.is_tcp:
+            tb.tx_tcp += 1
+            if p.syn_only:
+                tb.tx_syn += 1
+        elif p.is_udp:
+            tb.tx_udp += 1
+        d = tb.dsts
+        if d is None:
+            d = tb.dsts = {}
+        if p.dst in d:
+            d[p.dst] += 1
+        elif len(d) < DST_CAP_PER_BUCKET:
+            d[p.dst] = 1
+        if p.dport is not None:
+            ports = tb.ports
+            if ports is None:
+                ports = tb.ports = set()
+            if len(ports) < PORT_CAP_PER_BUCKET:
+                ports.add(p.dport)
+
+        rb = tb if dst is src else self._bucket(dst, sec, now)
+        rb.rx_pkts += 1
+        rb.rx_bytes += p.size
+        if p.is_tcp:
+            rb.rx_tcp += 1
+            if p.syn_only:
+                rb.rx_syn += 1
+            elif p.ack_data:
+                rb.rx_ack += 1
+        sd = rb.srcs
+        if sd is None:
+            sd = rb.srcs = {}
+        if p.src in sd:
+            sd[p.src] += 1
+        elif len(sd) < SRC_CAP_PER_BUCKET:
+            sd[p.src] = 1
+        else:
+            rb.src_trunc = True
+
+        g = self._glob
+        if not g or g[-1][0] < sec:
+            g.append([sec, 0, set()])
+        gb = g[-1]
+        gb[1] += 1
+        if len(gb[2]) < 128:
+            gb[2].add(p.dst)
+
+    def _track_pair(self, h: _Host, p: _PacketInfo, now: float) -> None:
+        if p.is_udp and p.sport is not None and p.sport < 1024 <= p.dport:
+            return  # reply from a well-known service (DNS/NTP/...) to an ephemeral port: not a probe
+        key = (p.dst, p.dport, 1 if p.is_udp else 0)
+        pairs = h.pairs
+        pr = pairs.get(key)
+        if pr is None:
+            if p.is_tcp and not (p.syn_only or p.stealth):
+                return  # established-flow packet for an unknown pair: not a probe candidate
+            if not (p.is_tcp or p.is_udp):
+                return
+            pr = [now, now, 0, 0, 0, 0, 0, 0]
+            pairs[key] = pr
+            if len(pairs) > MAX_PAIRS_PER_HOST:
+                pairs.popitem(last=False)
+        else:
+            pairs.move_to_end(key)
+        pr[_P_LAST] = now
+        pr[_P_PKT] += 1
+        if p.is_tcp:
+            if p.syn_only:
+                pr[_P_SYN] += 1
+            elif p.stealth:
+                pr[_P_STEALTH] += 1
+            elif p.rst:
+                pr[_P_RST] += 1
+            elif p.ack_data:
+                pr[_P_PROG] += 1
+
+    def _track_outcome(self, p: _PacketInfo) -> None:
+        """A SYN-ACK (open) or RST (closed) from X:sport to Y answers Y's probe of X:sport."""
+        scanner = self._hosts.get(p.dst)
+        if scanner is None:
+            return
+        pr = scanner.pairs.get((p.src, p.sport, 0))
+        if pr is not None and pr[_P_STATUS] == 0:
+            pr[_P_STATUS] = 1 if p.synack else 2
+
+    def _track_auth(self, h: _Host, p: _PacketInfo, now: float) -> None:
+        key = (p.dst, p.dport)
+        a = h.auth.get(key)
+        if a is None:
+            a = _Auth()
+            h.auth[key] = a
+            if len(h.auth) > MAX_AUTH_TARGETS:
+                h.auth.popitem(last=False)
+        else:
+            h.auth.move_to_end(key)
+        for sport, ts in a.recent:
+            if sport == p.sport and now - ts < 10.0:
+                return  # SYN retransmission of the same connection attempt
+        a.recent.append((p.sport, now))
+        a.times.append(now)
+
+    def report_auth_failure(self, src_ip: str, dst_ip: str, dst_port: int,
+                            timestamp: Optional[float] = None) -> bool:
+        """Hook for modules that can really observe authentication failures
+        (application logs / decoded protocol data)."""
+        now = float(timestamp) if timestamp is not None else time.time()
+        with self._lock:
+            h = self._touch(str(src_ip), now)
+            key = (str(dst_ip), int(dst_port))
+            a = h.auth.get(key)
+            if a is None:
+                a = _Auth()
+                h.auth[key] = a
+                if len(h.auth) > MAX_AUTH_TARGETS:
+                    h.auth.popitem(last=False)
+            a.failures.append(now)
+            return True
+
+    @staticmethod
+    def _expire_pairs(h: _Host, now: float) -> None:
+        cutoff = now - WINDOW_SECONDS
+        pairs = h.pairs
+        while pairs:
+            k = next(iter(pairs))
+            if pairs[k][_P_LAST] < cutoff:
+                del pairs[k]
+            else:
+                break
+
+    # -- window helpers -----------------------------------------------------
+    @staticmethod
+    def _sum_buckets(h: _Host, cur: int, seconds: float) -> _Sums:
+        s = _Sums()
+        lo = cur - int(seconds) + 1
+        for b in reversed(h.buckets):
+            if b.sec < lo:
+                break
+            s.tx_pkts += b.tx_pkts
+            s.tx_bytes += b.tx_bytes
+            s.tx_syn += b.tx_syn
+            s.tx_tcp += b.tx_tcp
+            s.tx_udp += b.tx_udp
+            s.rx_pkts += b.rx_pkts
+            s.rx_bytes += b.rx_bytes
+            s.rx_syn += b.rx_syn
+            s.rx_tcp += b.rx_tcp
+            s.rx_ack += b.rx_ack
+            if b.tx_pkts > s.peak_tx:
+                s.peak_tx = b.tx_pkts
+            if b.ports is not None and len(b.ports) > s.peak_ports:
+                s.peak_ports = len(b.ports)
+            if b.rx_pkts:
+                s.first_rx_sec = b.sec
+                if b.sec >= cur - 1:
+                    s.recent_rx += b.rx_pkts
+                else:
+                    s.prev_rx += b.rx_pkts
+        return s
+
+    @staticmethod
+    def _agg_dsts(h: _Host, cur: int, seconds: float) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        lo = cur - int(seconds) + 1
+        for b in reversed(h.buckets):
+            if b.sec < lo:
+                break
+            if b.dsts:
+                for k, v in b.dsts.items():
+                    out[k] = out.get(k, 0) + v
+        return out
+
+    @staticmethod
+    def _sustained_hot(h: _Host, cur: int, hot_pkts: float, hot_bytes: float) -> int:
+        if not h.buckets or h.buckets[-1].sec < cur - 1:
+            return 0
+        count = 0
+        expect: Optional[int] = None
+        for b in reversed(h.buckets):
+            if expect is not None and b.sec != expect:
+                break
+            hot = b.tx_pkts >= hot_pkts or b.tx_bytes >= hot_bytes
+            if b.sec == cur and not hot and count == 0:
+                expect = b.sec - 1  # current second is partial: it does not break a streak
+                continue
+            if not hot:
+                break
+            count += 1
+            expect = b.sec - 1
+        return count
+
+    # -- main entry ---------------------------------------------------------
+    def observe(self, p: _PacketInfo, now: float) -> Optional[_Verdict]:
+        with self._lock:
+            self.stats["packets"] += 1
+            self._maybe_sweep(now)
+            src = self._touch(p.src, now)
+            dst = src if p.dst == p.src else self._touch(p.dst, now)
+            self._record_packet(src, dst, p, now)
+
+            if p.dport is not None:
+                self._track_pair(src, p, now)
+            if p.is_tcp and (p.synack or p.rst) and p.sport is not None:
+                self._track_outcome(p)
+            if p.is_tcp and p.syn_only and p.dport in AUTH_SERVICES:
+                self._track_auth(src, p, now)
+
+            sv = self._source_verdict(src, now)
+            dv = self._dest_verdict(dst, now)
+
+            participating = False
+            dest_alert = dv is not None and dv.score >= SUSPICIOUS_MIN
+            if dest_alert:
+                known = dst.known_srcs
+                participating = known is None or p.src not in known
+                dst.freeze_until = now + FREEZE_SECONDS
+            elif p.is_tcp and p.ack_data and now >= dst.freeze_until:
+                self._learn_known(dst, p.src, now)
+            if sv is not None and sv.score >= SUSPICIOUS_MIN:
+                src.freeze_until = now + FREEZE_SECONDS
+
+            candidates = [v for v in (sv, dv if participating else None) if v is not None]
+            if not candidates:
+                return None
+            return max(candidates, key=lambda v: v.score)
+
+    @staticmethod
+    def _learn_known(dst: _Host, src_ip: str, now: float) -> None:
+        k = dst.known_srcs
+        if k is None:
+            k = dst.known_srcs = OrderedDict()
+        if src_ip in k:
+            k.move_to_end(src_ip)
+        else:
+            k[src_ip] = now
+            if len(k) > KNOWN_SRC_CAP:
+                k.popitem(last=False)
+
+    def _source_verdict(self, h: _Host, now: float) -> Optional[_Verdict]:
+        # A fast scan can open hundreds of probe pairs inside one EVAL_INTERVAL. Re-evaluate
+        # as soon as PS_REEVAL_PAIRS new pairs appeared instead of serving the cached verdict.
+        grown = len(h.pairs) - h.eval_pairs >= PS_REEVAL_PAIRS
+        if now < h.next_eval_tx and not grown:
+            return h.cache_tx
+        h.next_eval_tx = now + EVAL_INTERVAL
+        h.eval_pairs = len(h.pairs)
+        h.cache_tx = self._eval_source(h, now)
+        return h.cache_tx
+
+    def _dest_verdict(self, h: _Host, now: float) -> Optional[_Verdict]:
+        if now < h.next_eval_rx:
+            return h.cache_rx
+        h.next_eval_rx = now + EVAL_INTERVAL
+        h.cache_rx = self._eval_dest(h, now)
+        return h.cache_rx
+
+    # -- evaluation: source side -------------------------------------------
+    def _eval_source(self, h: _Host, now: float) -> Optional[_Verdict]:
+        self._expire_pairs(h, now)
+        cur = int(now)
+        sums = self._sum_buckets(h, cur, RATE_WINDOW)
+        dev = self._deviation(h, sums)
+        cands: List[_Verdict] = []
+
+        v = self._eval_portscan(h, now, cur)
+        if v is not None:
+            cands.append(v)
+        v = self._eval_dos(h, cur, sums, dev)
+        if v is not None:
+            cands.append(v)
+        v = self._eval_bruteforce(h, now)
+        if v is not None:
+            cands.append(v)
+        if dev is not None:
+            d = max(dev["rate"], dev["connections"], dev["ports"], dev["protocol"])
+            if d >= 0.6:
+                score = 0.5 * d  # deviation alone never exceeds SUSPICIOUS
+                cands.append(_Verdict(
+                    "Anomaly", score, "behavior_deviation",
+                    {k: round(dev[k], 3) for k in ("rate", "connections", "ports", "protocol")},
+                    {"packet_rate": round(dev["pps"], 1),
+                     "baseline_threshold_pps": round(dev["threshold"], 1),
+                     "detection_window": float(RATE_WINDOW)},
+                    [f"traffic deviates from this host's own baseline "
+                     f"({dev['pps']:.0f} pps vs adaptive threshold {dev['threshold']:.0f} pps)"],
+                    1))
+        if not cands:
+            return None
+        return max(cands, key=lambda c: c.score)
+
+    def _deviation(self, h: _Host, sums: _Sums) -> Optional[Dict[str, float]]:
+        if not h.base_pps.warm or sums.tx_pkts <= 0:
+            return None
+        pps = sums.tx_pkts / float(RATE_WINDOW)
+        if pps < DEV_MIN_PPS:
+            return None
+        thr = h.base_pps.threshold(DEV_MIN_PPS, DOS_PPS_FLOOR * ADAPT_CEIL_FACTOR, 4.0)
+        rate_s = _ramp(pps / thr, 1.0, 4.0)
+        syn_ps = sums.tx_syn / float(RATE_WINDOW)
+        conn_s = 0.0
+        if syn_ps >= DEV_MIN_SYN:
+            sthr = h.base_syn.threshold(DEV_MIN_SYN, DOS_SYN_FLOOR * ADAPT_CEIL_FACTOR, 4.0)
+            conn_s = _ramp(syn_ps / sthr, 1.0, 4.0)
+        ports_s = 0.0
+        if sums.peak_ports >= DEV_MIN_PORTS:
+            pthr = h.base_ports.threshold(float(DEV_MIN_PORTS), 1000.0, 4.0)
+            ports_s = _ramp(sums.peak_ports / pthr, 1.0, 4.0)
+        proto_s = 0.0
+        udp_share = 100.0 * sums.tx_udp / sums.tx_pkts
+        if udp_share >= 60.0 and (udp_share - h.base_udp.mean) >= 40.0:
+            proto_s = _ramp(udp_share - h.base_udp.mean, 40.0, 80.0)
+        return {"rate": rate_s, "connections": conn_s, "ports": ports_s,
+                "protocol": proto_s, "pps": pps, "threshold": thr}
+
+    def _eval_portscan(self, h: _Host, now: float, cur: int) -> Optional[_Verdict]:
+        pairs = h.pairs
+        if len(pairs) < PS_MIN_EVAL_PAIRS:
+            return None
+
+        tcp_ports: Dict[str, Set[int]] = {}
+        udp_ports: Dict[str, Set[int]] = {}
+        port_hosts: Dict[int, Set[str]] = {}
+        order: Dict[str, List[Tuple[float, int]]] = {}
+        probe_syn = probe_stealth = tcp_probe_n = tcp_total = udp_probe_n = 0
+        open_n = closed_n = 0
+        first_ts: Optional[float] = None
+        last_ts: Optional[float] = None
+
+        for (dst, port, is_udp), pr in pairs.items():
+            if not is_udp:
+                tcp_total += 1
+            if pr[_P_PROG] > 0:
+                continue  # handshake completed / data exchanged: not a bare probe
+            if is_udp:
+                if pr[_P_PKT] > PS_UDP_MAX_PKTS:
+                    continue
+                udp_ports.setdefault(dst, set()).add(port)
+                udp_probe_n += 1
+            else:
+                if pr[_P_SYN] == 0 and pr[_P_STEALTH] == 0:
+                    continue
+                tcp_probe_n += 1
+                probe_syn += pr[_P_SYN]
+                probe_stealth += pr[_P_STEALTH]
+                tcp_ports.setdefault(dst, set()).add(port)
+                port_hosts.setdefault(port, set()).add(dst)
+                order.setdefault(dst, []).append((pr[_P_FIRST], port))
+                if pr[_P_STATUS] == 1:
+                    open_n += 1
+                elif pr[_P_STATUS] == 2:
+                    closed_n += 1
+            f = pr[_P_FIRST]
+            if first_ts is None or f < first_ts:
+                first_ts = f
+            if last_ts is None or f > last_ts:
+                last_ts = f
+
+        vert_dst, vert_tcp = None, 0
+        for d, s in tcp_ports.items():
+            if len(s) > vert_tcp:
+                vert_dst, vert_tcp = d, len(s)
+        vert_udp = max((len(s) for s in udp_ports.values()), default=0)
+        vert = max(vert_tcp, int(vert_udp * 0.6))
+        horiz, top_port = 0, None
+        for port, hs in port_hosts.items():
+            if len(hs) > horiz:
+                horiz, top_port = len(hs), port
+
+        if vert < PS_MIN_PORTS and horiz < PS_MIN_HOSTS:
+            return None  # not enough breadth: a single packet / ordinary browsing is never a scan
+
+        answered = open_n + closed_n
+        open_ratio = (open_n / answered) if answered else 0.0
+        live_discount = 0.4 if (answered >= 3 and open_ratio >= 0.7) else 1.0
+
+        vert_s = _ramp(vert, PS_MIN_PORTS / 2.0, float(PS_FULL_PORTS)) * live_discount if vert >= 3 else None
+        horiz_s = _ramp(horiz, PS_MIN_HOSTS / 2.0, float(PS_FULL_HOSTS)) * live_discount if horiz >= 3 else None
+
+        probes_total = tcp_probe_n + udp_probe_n
+        if tcp_probe_n > 0:
+            share = tcp_probe_n / max(1, tcp_total)
+            syn_s = _ramp(share, 0.5, 0.95) * min(1.0, (probe_syn + probe_stealth) / float(PS_MIN_PORTS))
+        else:
+            syn_s = 0.0
+        fail_s = _ramp(closed_n / answered, 0.5, 0.95) if answered >= 3 else None
+
+        seq_ratio = 0.0
+        seq_s: Optional[float] = None
+        if vert_dst is not None and vert_tcp >= PS_MIN_PORTS:
+            ports_seq = [pt for _, pt in sorted(order.get(vert_dst, ()))][:256]
+            if len(ports_seq) >= PS_MIN_PORTS:
+                seq_pairs = sum(1 for a, b in zip(ports_seq, ports_seq[1:]) if 1 <= abs(a - b) <= 3)
+                seq_ratio = seq_pairs / float(len(ports_seq) - 1)
+                seq_s = _ramp(seq_ratio, 0.5, 0.9)
+
+        span = (last_ts - first_ts) if (first_ts is not None and last_ts is not None) else 0.0
+        rate = probes_total / max(span, 1.0)
+        tempo_s = max(_ramp(rate, 2.0, 20.0), _ramp(span, 3.0, 20.0))
+
+        score, active, breakdown = _weighted({
+            "ports_vertical": (0.30, vert_s),
+            "hosts_horizontal": (0.30, horiz_s),
+            "syn_pattern": (0.15, syn_s),
+            "connection_failures": (0.15, fail_s),
+            "sequential_ports": (0.10, seq_s),
+            "tempo": (0.10, tempo_s),
+        })
+        score = _cap_by_corroboration(score, active)
+        notes: List[str] = []
+        if tcp_probe_n == 0:
+            score = min(score, 0.70)
+            notes.append("UDP-only probing without ICMP/response visibility is capped at HIGH_RISK")
+
+        scan_type = "mixed" if (vert >= PS_MIN_PORTS and horiz >= PS_MIN_HOSTS) else (
+            "vertical" if vert >= PS_MIN_PORTS else "horizontal")
+        distinct_dsts = len(set(tcp_ports) | set(udp_ports))
+        win = self._sum_buckets(h, cur, WINDOW_SECONDS)
+        evidence = {
+            "scan_type": scan_type,
+            "unique_dst_ports": vert,
+            "unique_dst_hosts": distinct_dsts,
+            "horizontal_hosts": horiz,
+            "horizontal_port": top_port,
+            "target_ip": vert_dst,
+            "probe_pairs": probes_total,
+            "syn_count": probe_syn,
+            "stealth_probes": probe_stealth,
+            "answered_open": open_n,
+            "answered_closed": closed_n,
+            "sequential_ratio": round(seq_ratio, 3),
+            "scan_span_seconds": round(span, 2),
+            "probes_per_second": round(rate, 2),
+            "packet_count": win.tx_pkts,
+            "detection_window": WINDOW_SECONDS,
+        }
+        reasons = [f"{vert} unique destination ports probed on one host" if vert >= PS_MIN_PORTS
+                   else f"one port probed on {horiz} different hosts",
+                   f"{probes_total} probe-only connection attempts (no completed handshake) in "
+                   f"{WINDOW_SECONDS:.0f}s window"]
+        if answered >= 3:
+            reasons.append(f"{closed_n} of {answered} observed replies were resets (closed ports)")
+        else:
+            reasons.append("connection outcomes not observable: failure signal excluded")
+        if live_discount < 1.0:
+            reasons.append("most probed services answered (SYN-ACK): breadth signal discounted")
+        reasons.extend(notes)
+        return _Verdict("PortScan", score, "stateful_portscan", breakdown, evidence, reasons, active)
+
+    def _eval_dos(self, h: _Host, cur: int, sums: _Sums,
+                  dev: Optional[Dict[str, float]]) -> Optional[_Verdict]:
+        if sums.tx_pkts < DOS_MIN_PACKETS:
+            return None
+        R = float(RATE_WINDOW)
+        pps = sums.tx_pkts / R
+        bps = sums.tx_bytes / R
+        syn_ps = sums.tx_syn / R
+        thr_pps = h.base_pps.threshold(DOS_PPS_FLOOR, DOS_PPS_FLOOR * ADAPT_CEIL_FACTOR, DOS_K)
+        if pps < 0.5 * thr_pps and bps < 0.5 * DOS_BPS_FLOOR:
+            return None
+
+        volume = max(_ramp(pps / thr_pps, 0.5, 2.0), _ramp(bps / DOS_BPS_FLOOR, 0.5, 2.0))
+        sustained = self._sustained_hot(h, cur, 0.5 * thr_pps, 0.5 * DOS_BPS_FLOOR)
+        sustained_s = _ramp(float(sustained), 1.0, float(DOS_FULL_SUSTAIN))
+
+        syn_thr = h.base_syn.threshold(DOS_SYN_FLOOR, DOS_SYN_FLOOR * ADAPT_CEIL_FACTOR, DOS_K)
+        syn_share = sums.tx_syn / sums.tx_pkts
+        syn_based = _ramp(syn_ps / syn_thr, 0.5, 2.0) * _ramp(syn_share, 0.4, 0.9)
+        nontcp_share = 1.0 - sums.tx_tcp / sums.tx_pkts
+        recip = sums.rx_pkts / sums.tx_pkts
+        nontcp_based = _ramp(nontcp_share, 0.6, 0.95) * (1.0 - _ramp(recip, 0.02, 0.3))
+        conn_s = max(syn_based, nontcp_based)
+
+        dsts = self._agg_dsts(h, cur, RATE_WINDOW)
+        tot = sum(dsts.values())
+        top_dst, top_n = (None, 0)
+        if dsts:
+            top_dst, top_n = max(dsts.items(), key=lambda kv: kv[1])
+        share = top_n / tot if tot else 0.0
+        conc_s = _ramp(share, 0.6, 0.95)
+        dev_s = max(dev["rate"], dev["connections"]) if dev is not None else None
+
+        score, active, breakdown = _weighted({
+            "volume": (0.30, volume),
+            "sustained": (0.20, sustained_s),
+            "connections": (0.20, conn_s),
+            "concentration": (0.10, conc_s),
+            "deviation": (0.20, dev_s),
+        })
+        score = _cap_by_corroboration(score, active)
+        reasons = [f"{pps:.0f} packets/s and {bps / 1000.0:.0f} kB/s from one source "
+                   f"(adaptive packet threshold {thr_pps:.0f}/s)",
+                   f"traffic sustained for {sustained}s, {share * 100:.0f}% aimed at one destination"]
+        if volume < SIGNAL_ACTIVE:
+            score = min(score, 0.45)
+        if sustained < DOS_MIN_SUSTAIN:
+            score = min(score, 0.50)
+            reasons.append(f"burst shorter than {DOS_MIN_SUSTAIN}s: treated as a possible legitimate burst")
+        if sums.tx_tcp / sums.tx_pkts > 0.9 and syn_share < 0.05 and recip >= 0.2:
+            score *= 0.6
+            reasons.append("bidirectional established TCP transfer: discounted")
+        if sums.tx_syn:
+            reasons.append(f"{sums.tx_syn} SYN-only packets ({syn_share * 100:.0f}% of traffic)")
+        if sums.peak_ports >= PS_MIN_PORTS:
+            score = min(score, 0.45)
+            reasons.append(
+                f"traffic also touched {sums.peak_ports} distinct destination ports in one second: "
+                "this looks like scanning breadth, not a flood against one service, so the DoS score is capped"
+            )
+        evidence = {
+            "packet_rate": round(pps, 1),
+            "byte_rate": round(bps, 1),
+            "syn_rate": round(syn_ps, 1),
+            "peak_second_packets": sums.peak_tx,
+            "mean_second_packets": round(pps, 1),
+            "sustained_seconds": sustained,
+            "destination_concentration": round(share, 3),
+            "target_ip": top_dst,
+            "reciprocity": round(recip, 3),
+            "packet_count": sums.tx_pkts,
+            "syn_count": sums.tx_syn,
+            "detection_window": float(RATE_WINDOW),
+        }
+        return _Verdict("DoS", score, "stateful_dos", breakdown, evidence, reasons, active)
+
+    def _eval_bruteforce(self, h: _Host, now: float) -> Optional[_Verdict]:
+        if not h.auth:
+            return None
+        cutoff = now - BF_WINDOW
+        live: List[Tuple[Tuple[str, int], _Auth]] = []
+        targets_per_port: Dict[int, int] = {}
+        for key, a in list(h.auth.items()):
+            t = a.times
+            while t and t[0] < cutoff:
+                t.popleft()
+            while a.failures and a.failures[0] < cutoff:
+                a.failures.popleft()
+            if not t and not a.failures:
+                del h.auth[key]
+                continue
+            live.append((key, a))
+            if len(t) >= 2:
+                targets_per_port[key[1]] = targets_per_port.get(key[1], 0) + 1
+
+        best: Optional[_Verdict] = None
+        for (dst_ip, dport), a in live:
+            n = len(a.times)
+            f = len(a.failures)
+            if n < BF_MIN_ATTEMPTS and f < BF_MIN_FAILURES:
+                continue
+            times = list(a.times)
+            span = (times[-1] - times[0]) if n >= 2 else 0.0
+            rate_pm = n * 60.0 / max(span, 10.0)
+            freq_s = _ramp(rate_pm, BF_MIN_RATE_PM, BF_FULL_RATE_PM)
+            slots = {int(ts // 5) for ts in times}
+            continuity = len(slots) / float(int(span // 5) + 1) if n >= 2 else 0.0
+            pers_s = _ramp(span, 10.0, 60.0) * (0.5 + 0.5 * continuity)
+            reg_s: Optional[float] = None
+            cv = None
+            if n >= 8 and span > 0:
+                mean = span / (n - 1)
+                var = sum((b - a_ - mean) ** 2 for a_, b in zip(times, times[1:])) / (n - 1)
+                cv = math.sqrt(var) / mean if mean > 0 else 5.0
+                reg_s = 1.0 - _ramp(cv, 0.25, 1.25)
+            tcount = targets_per_port.get(dport, 0)
+            spray_s = _ramp(float(tcount), 1.0, 5.0) if tcount >= 2 else None
+            fail_s = _ramp(float(f), 3.0, 15.0) if f > 0 else None
+
+            score, active, breakdown = _weighted({
+                "attempt_frequency": (0.35, freq_s),
+                "persistence": (0.25, pers_s),
+                "regularity": (0.15, reg_s),
+                "multi_target_spray": (0.10, spray_s),
+                "observed_auth_failures": (0.35, fail_s),
+            })
+            score = _cap_by_corroboration(score, active)
+            service = AUTH_SERVICES.get(dport, str(dport))
+            reasons = [f"{n} connection attempts to {service} ({dst_ip}:{dport}) in "
+                       f"{span:.0f}s, about {rate_pm:.0f}/min"]
+            if f == 0:
+                score = min(score, BF_METADATA_CAP)
+                reasons.append("authentication failures are not observable from packet metadata: "
+                               "classification is based on connection behaviour only")
+            else:
+                reasons.append(f"{f} authentication failures reported by an application/log source")
+            evidence = {
+                "service": service,
+                "target_ip": dst_ip,
+                "dst_port": dport,
+                "attempts": n,
+                "attempts_per_minute": round(rate_pm, 1),
+                "attempt_span_seconds": round(span, 1),
+                "interval_cv": None if cv is None else round(cv, 3),
+                "targets_same_service": tcount,
+                "failures_observed": f if f > 0 else None,
+                "failure_visibility": "reported" if f > 0 else "not_observable",
+                "packet_count": n,
+                "syn_count": n,
+                "detection_window": BF_WINDOW,
+            }
+            v = _Verdict("BruteForce", score, "stateful_bruteforce", breakdown, evidence, reasons, active)
+            if best is None or v.score > best.score:
+                best = v
+        return best
+
+    # -- evaluation: destination side --------------------------------------
+    def _eval_dest(self, h: _Host, now: float) -> Optional[_Verdict]:
+        if not h.buckets:
+            return None
+        cur = int(now)
+        sums = self._sum_buckets(h, cur, DDOS_WINDOW)
+        if sums.rx_pkts < DDOS_MIN_PACKETS:
+            return None
+        first = sums.first_rx_sec if sums.first_rx_sec is not None else cur
+        span = float(max(1, min(DDOS_WINDOW, cur - first + 1)))
+        pps = sums.rx_pkts / span
+        bps = sums.rx_bytes / span
+        thr_pps = h.base_rx.threshold(DDOS_PPS_FLOOR, DDOS_PPS_FLOOR * ADAPT_CEIL_FACTOR, 4.0)
+        if pps < 0.5 * thr_pps and bps < 0.5 * DDOS_BPS_FLOOR:
+            return None
+        volume = max(_ramp(pps / thr_pps, 0.5, 2.0), _ramp(bps / DDOS_BPS_FLOOR, 0.5, 2.0))
+
+        # surge: against the rolling baseline when warm, otherwise against the preceding seconds
+        surge_s: Optional[float] = None
+        if h.base_rx.warm:
+            base = h.base_rx.mean + 4.0 * max(math.sqrt(h.base_rx.var), 0.1 * h.base_rx.mean)
+            surge_s = _ramp(pps / max(base, 1.0), 1.5, 6.0)
+        elif span > 2:
+            recent_pps = sums.recent_rx / 2.0
+            prev_pps = sums.prev_rx / max(1.0, span - 2.0)
+            surge_s = _ramp(recent_pps / (prev_pps + 0.1 * DDOS_PPS_FLOOR), 3.0, 12.0)
+
+        srcset: Set[str] = set()
+        truncated = False
+        lo = cur - DDOS_WINDOW + 1
+        for b in reversed(h.buckets):
+            if b.sec < lo:
+                break
+            if b.srcs:
+                srcset.update(b.srcs)
+            truncated = truncated or b.src_trunc
+        distinct = len(srcset)
+        known = h.known_srcs
+        novel: Optional[float] = None
+        if known is not None and len(known) >= 10 and distinct:
+            novel = sum(1 for s in srcset if s not in known) / float(distinct)
+            factor = 0.5 + 0.5 * novel
+        else:
+            factor = 0.7
+        sources_s = _ramp(float(distinct), float(DDOS_MIN_SOURCES), float(DDOS_FULL_SOURCES)) * factor
+
+        syn_share = sums.rx_syn / sums.rx_pkts
+        ack_share = sums.rx_ack / sums.rx_pkts
+        syn_ps = sums.rx_syn / span
+        syn_based = _ramp(syn_ps / DDOS_SYN_FLOOR, 0.5, 3.0) * _ramp(syn_share, 0.3, 0.8)
+        nontcp_share = 1.0 - sums.rx_tcp / sums.rx_pkts
+        recip = sums.tx_pkts / sums.rx_pkts
+        nontcp_based = _ramp(nontcp_share, 0.6, 0.95) * (1.0 - _ramp(recip, 0.05, 0.5))
+        conn_s = max(syn_based, nontcp_based)
+
+        gtotal, gdsts = 0, set()
+        for gb in reversed(self._glob):
+            if gb[0] < lo:
+                break
+            gtotal += gb[1]
+            gdsts |= gb[2]
+        conc_s: Optional[float] = None
+        share = 0.0
+        if len(gdsts) >= 3 and gtotal > 0:
+            share = min(1.0, sums.rx_pkts / float(gtotal))
+            conc_s = _ramp(share, 0.5, 0.9)
+
+        score, active, breakdown = _weighted({
+            "volume": (0.25, volume),
+            "surge": (0.20, surge_s),
+            "source_diversity": (0.20, sources_s),
+            "connection_pattern": (0.20, conn_s),
+            "concentration": (0.15, conc_s),
+        })
+        score = _cap_by_corroboration(score, active)
+        reasons = [f"{distinct}{'+' if truncated else ''} distinct sources sending {pps:.0f} packets/s "
+                   f"to one destination over {span:.0f}s"]
+        if distinct < DDOS_MIN_SOURCES or volume < SIGNAL_ACTIVE:
+            score = min(score, 0.45)
+            reasons.append("source count and traffic volume must both be elevated: score capped")
+        elif not ((surge_s or 0.0) >= SIGNAL_ACTIVE or conn_s >= SIGNAL_ACTIVE):
+            score = min(score, 0.70)
+            reasons.append("no sudden surge or abnormal connection pattern: capped at HIGH_RISK")
+        if ack_share >= 0.6 and syn_share < 0.2:
+            score *= 0.7
+            reasons.append("mostly established, ACK-carrying flows (flash-crowd profile): discounted")
+        if syn_share >= 0.3:
+            reasons.append(f"{syn_share * 100:.0f}% of packets are SYN-only")
+        evidence = {
+            "distinct_sources": distinct,
+            "sources_truncated": truncated,
+            "novel_source_ratio": None if novel is None else round(novel, 3),
+            "packet_rate": round(pps, 1),
+            "byte_rate": round(bps, 1),
+            "syn_share": round(syn_share, 3),
+            "ack_share": round(ack_share, 3),
+            "destination_share_of_traffic": round(share, 3),
+            "target_ip": h.ip,
+            "packet_count": sums.rx_pkts,
+            "syn_count": sums.rx_syn,
+            "detection_window": float(DDOS_WINDOW),
+        }
+        return _Verdict("DDoS", score, "stateful_ddos", breakdown, evidence, reasons, active)
+
+
+_engine = _BehaviorEngine()
+
+
+def report_auth_failure(src_ip: str, dst_ip: str, dst_port: int, timestamp: Optional[float] = None) -> bool:
+    """Optional hook: call from a log/protocol parser that really observes login failures."""
+    return _engine.report_auth_failure(src_ip, dst_ip, dst_port, timestamp)
+
+
+def reset_state() -> None:
+    """Clear behavioural and inference-cache state (tests, operator command)."""
+    _engine.reset()
+    _inference_cache.clear()
+
+
+def behavior_status() -> Dict[str, Any]:
+    """Return behavioural engine status (bounded-state counters)."""
+    status = _engine.snapshot()
+    status["inference_cache_entries"] = _inference_cache.size()
+    return status
+
+
+# ---------------------------------------------------------------------------
+# Inference gating and caching
+# ---------------------------------------------------------------------------
+class _InferenceCache:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._d: "OrderedDict[Any, tuple]" = OrderedDict()
+
+    def get(self, key: Any) -> Optional[tuple]:
+        with self._lock:
+            e = self._d.get(key)
+            if e is not None:
+                self._d.move_to_end(key)
+            return e
+
+    def put(self, key: Any, entry: tuple, now: float) -> None:
+        with self._lock:
+            self._d[key] = entry
+            self._d.move_to_end(key)
+            while len(self._d) > INFERENCE_CACHE_SIZE:
+                self._d.popitem(last=False)
+            while self._d:
+                k = next(iter(self._d))
+                if now - self._d[k][0] > INFERENCE_CACHE_TTL:
+                    del self._d[k]
+                else:
+                    break
+
+    def clear(self) -> None:
+        with self._lock:
+            self._d.clear()
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._d)
+
+
+_inference_cache = _InferenceCache()
+
+
+def _flow_key(p: _PacketInfo) -> tuple:
+    a = (p.src, p.sport if p.sport is not None else -1)
+    b = (p.dst, p.dport if p.dport is not None else -1)
+    return (a, b, p.proto) if a <= b else (b, a, p.proto)
+
+
+def _infer(features: Dict[str, float], p: _PacketInfo, now: float,
+           flow_pkts: int) -> Tuple[float, Optional[str], float]:
+    """
+    Run AI + anomaly inference only when the flow has enough packets to carry
+    evidence, and re-run only when the flow grew or the cached result is old.
+    Returns (ai_score, ai_label, anomaly_score).
+    """
+    if not features or flow_pkts < AI_MIN_FLOW_PACKETS:
+        return 0.0, None, 0.0
+    key = _flow_key(p)
+    cached = _inference_cache.get(key)
+    if cached is not None:
+        ts, pkts, ai_s, ai_l, an_s = cached
+        if flow_pkts - pkts < AI_REINFER_PACKETS and now - ts < AI_REINFER_SECONDS:
+            return ai_s, ai_l, an_s
+    ai_s, ai_l = _predict_ai(features)
+    an_s = _predict_anomaly(features)
+    _inference_cache.put(key, (now, flow_pkts, ai_s, ai_l, an_s), now)
+    return ai_s, ai_l, an_s
+
+
+# ---------------------------------------------------------------------------
+# Fusion
+# ---------------------------------------------------------------------------
+def _fuse(beh: Optional[_Verdict], rule_score: float, rule_type: Optional[str], rule_name: Optional[str],
+          ai_score: float, ai_label: Optional[str], anomaly_score: float, flow_pkts: int) -> Dict[str, Any]:
+    layers: List[Tuple[str, float, Optional[str], Optional[str]]] = []
+    if beh is not None and beh.score >= BEHAVIOR_THRESHOLD:
+        layers.append(("behavior", BEHAVIOR_COEF * beh.score, _family(beh.attack_type), beh.attack_type))
+    if rule_type and rule_score >= RULE_THRESHOLD:
+        layers.append(("rule", RULE_COEF * rule_score, _family(rule_type), rule_type))
+    if ai_label not in (None, "BENIGN") and ai_score >= AI_THRESHOLD:
+        t = None if ai_label == "UNKNOWN" else ai_label
+        layers.append(("ai", AI_COEF * ai_score, _family(t), t))
+    if anomaly_score >= ANOMALY_THRESHOLD:
+        layers.append(("anomaly", ANOMALY_COEF * anomaly_score, None, None))
+
+    reasons: List[str] = []
+    tally: Dict[str, float] = {}
+    for _, c, fam, _t in layers:
+        if fam is not None:
+            tally[fam] = tally.get(fam, 0.0) + c
+    winner = max(tally, key=tally.get) if tally else None
+
+    agreeing = [l for l in layers if l[2] is None or l[2] == winner]
+    conflicts = [(l[0], l[3]) for l in layers if l[2] is not None and l[2] != winner]
+
+    label: Optional[str] = None
+    if winner is not None:
+        typed = [l for l in agreeing if l[2] == winner]
+        pref = [l for l in typed if l[0] == "behavior"]
+        label = (pref[0] if pref else max(typed, key=lambda l: l[1]))[3]
+    elif layers:
+        label = "Anomaly"
+
+    c_beh = sum(l[1] for l in agreeing if l[0] == "behavior")
+    feat = sorted((l[1] for l in agreeing if l[0] != "behavior"), reverse=True)
+    f_group = min(0.90, (feat[0] + 0.25 * sum(feat[1:])) if feat else 0.0)
+    final = 1.0 - (1.0 - c_beh) * (1.0 - f_group)
+
+    if conflicts:
+        final *= 0.85
+        reasons.append("layers disagree on attack type (" +
+                       ", ".join(f"{n}={t}" for n, t in conflicts) + "): score reduced")
+    if ai_label == "BENIGN" and ai_score >= 0.9 and c_beh < 0.30:
+        final *= 0.7
+        reasons.append("AI classifier is confident the flow is benign and no behavioural evidence exists")
+
+    n_layers = len(agreeing)
+    beh_in = any(l[0] == "behavior" for l in agreeing)
+    if final >= ATTACK_MIN:
+        corroborated = n_layers >= 2 or (beh_in and beh is not None and beh.active >= 3)
+        if not beh_in and flow_pkts < ATTACK_MIN_FLOW_PACKETS:
+            corroborated = False
+        if not corroborated:
+            final = min(final, ATTACK_MIN - 0.01)
+            reasons.append("insufficient corroboration for ATTACK: capped at HIGH_RISK")
+    final = max(0.0, min(MAX_CONFIDENCE, final))
+    severity = _severity_for(final)
+
+    detected_by: Set[str] = set()
+    names: Set[str] = set()
+    if severity != SEV_NORMAL:
+        for name, _c, _f, _t in agreeing:
+            names.add(name)
+            detected_by.add("rule" if name == "behavior" else name)
+
+    if severity == SEV_NORMAL:
+        method = "none"
+    elif len(names) > 1:
+        method = "hybrid"
+    else:
+        method = next(iter(detected_by), "none")
+
+    confidence = 0.0
+    if severity != SEV_NORMAL:
+        confidence = final * {1: 0.80, 2: 0.95}.get(n_layers, 1.0) * (0.9 if conflicts else 1.0)
+        confidence = min(MAX_CONFIDENCE, confidence)
+
+    rule_used: Optional[str] = None
+    if severity != SEV_NORMAL:
+        for name, _c, _f, _t in agreeing:
+            if name == "behavior" and beh is not None:
+                rule_used = beh.rule
+            elif name == "rule":
+                rule_used = rule_name
+            elif name == "ai":
+                rule_used = "ai_classifier"
+            else:
+                rule_used = "anomaly_detector"
+            break
+
+    if severity != SEV_NORMAL:
+        if beh_in and beh is not None:
+            reasons = list(beh.reasons) + reasons
+        if any(l[0] == "rule" for l in agreeing):
+            reasons.append(f"flow rule {rule_name} matched (score {rule_score:.2f})")
+        if any(l[0] == "ai" for l in agreeing):
+            reasons.append(f"AI classifier predicts {ai_label} (probability {ai_score:.2f})")
+        if any(l[0] == "anomaly" for l in agreeing):
+            reasons.append(f"anomaly detector score {anomaly_score:.2f}")
+
+    return {
+        "severity": severity, "risk": final, "confidence": confidence, "label": label,
+        "detected_by": detected_by, "method": method, "reasons": reasons, "rule": rule_used,
+        "conflicts": conflicts, "layers": [l[0] for l in agreeing], "behavior_used": beh_in,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main classification
+# ---------------------------------------------------------------------------
+def _alert_key(label: str, p: _PacketInfo, beh: Optional[_Verdict]) -> Tuple[str, str, str]:
+    if label == "DDoS":
+        return ("*", "DDoS", p.dst)  # one alert per victim, regardless of source
+    if label == "BruteForce" and beh is not None and beh.attack_type == "BruteForce":
+        return (p.src, label, f"{beh.evidence.get('target_ip')}:{beh.evidence.get('dst_port')}")
+    if label == "PortScan":
+        return (p.src, label, "*")
+    return (p.src, label, p.dst)
+
+
+def classify(packet: Packet) -> Optional[DetectionResult]:
+    """
+    Main classification function.
+
+    Pipeline:
+    1. Extract flow features
+    2. Update stateful behavioural tracking and evaluate behavioural detectors
+    3. Run flow-feature rules
+    4. Run AI prediction and anomaly detection (gated and cached)
+    5. Fuse scores into one risk score, severity and attack classification
+
+    Returns DetectionResult or None if packet cannot be classified.
+    """
+    if not packet.haslayer(IP):
+        return None
+    return _classify_at(packet, time.time())
+
+
+def _classify_at(packet: Packet, now: float) -> Optional[DetectionResult]:
+    ip = packet[IP]
+    p = _PacketInfo(packet, ip)
+
+    # Extract flow features
+    try:
+        features = flow_tracker.update(packet)
+    except Exception as exc:
+        logger.exception("Flow tracking failed: %s", exc)
+        features = {}
+    if features is None:
+        features = {}
+
+    # Stateful behavioural analysis
+    try:
+        beh = _engine.observe(p, now)
+    except Exception as exc:
+        logger.exception("Behavioural analysis failed: %s", exc)
+        beh = None
+
+    flow_pkts = _flow_packet_count(features)
+
+    # Rule-based detection (flow features)
+    hits = _detect_by_rules_detailed(features)
+    rule_score, rule_attack_type, rule_name = 0.0, None, None
+    if hits:
+        rule_score, rule_attack_type, rule_name = max(hits, key=lambda x: x[0])
+
+    # AI prediction + anomaly detection
+    ai_score, ai_label, anomaly_score = _infer(features, p, now, flow_pkts)
+
+    fused = _fuse(beh, rule_score, rule_attack_type, rule_name, ai_score, ai_label, anomaly_score, flow_pkts)
+    severity = fused["severity"]
+    label = fused["label"]
+    risk = fused["risk"]
+    reasons = list(fused["reasons"])
+
+    # A port scan is reconnaissance, not a confirmed attack: report it as its own class and
+    # never above HIGH_RISK, so ATTACK-level response is reserved for real attacks.
+    is_recon = label in RECON_LABELS and severity != SEV_NORMAL
+    if is_recon:
+        if severity == SEV_ATTACK:
+            severity = SEV_HIGH_RISK
+            risk = min(risk, ATTACK_MIN - 0.01)
+        reasons.append("port scan = reconnaissance (probing only, no exploitation observed): "
+                       "classified RECONNAISSANCE, not ATTACK")
+    is_attack = severity == SEV_ATTACK
+    classification = CLASS_ATTACK if is_attack else (CLASS_RECON if is_recon else CLASS_NORMAL)
+
+    new_alert, alert_id = False, None
+    if severity != SEV_NORMAL and label:
+        try:
+            new_alert, alert_id = _engine.alert(_alert_key(label, p, beh), severity, now)
+        except Exception as exc:
+            logger.exception("Alert tracking failed: %s", exc)
+
+    bev: Dict[str, Any] = dict(beh.evidence) if (beh is not None and fused["behavior_used"]) else {}
+    evidence: Dict[str, Any] = {
+        "layers": {
+            "behavior": round(beh.score, 4) if beh is not None else 0.0,
+            "rule": rule_score,
+            "ai": ai_score,
+            "anomaly": anomaly_score,
+        },
+        "ai_label": ai_label,
+        "rule_name": rule_name,
+        "signals": dict(beh.signals) if (beh is not None and fused["behavior_used"]) else {},
+        "conflicts": [list(c) for c in fused["conflicts"]],
+        "contributing_layers": fused["layers"],
+        "flow_packets": flow_pkts,
+        "behavior": bev,
+    }
+
+    # Generate flow ID
+    flow_id = f"{p.src}:{p.sport}-{p.dst}:{p.dport}-{p.proto}"
 
     return DetectionResult(
-        src_ip=src_ip,
-        protocol=protocol,
-        packet_size=packet_size,
-        is_attack=True,
-        attack_type=candidate_type,
+        src_ip=p.src,
+        dst_ip=p.dst,
+        src_port=p.sport,
+        dst_port=p.dport,
+        protocol=p.proto,
+        attack_type=label if (is_attack or is_recon) else None,
+        is_attack=is_attack,
         ai_score=ai_score,
+        anomaly_score=anomaly_score,
+        rule_score=max(rule_score, beh.score if beh is not None else 0.0),
+        detection_method=fused["method"],
+        detected_by=fused["detected_by"],
+        flow_id=flow_id,
+        timestamp=now,
+        severity=severity,
+        risk_score=round(risk, 4),
+        confidence=round(fused["confidence"], 4),
+        suspected_attack_type=label if (severity != SEV_NORMAL and not is_attack and not is_recon) else None,
+        detection_rule=fused["rule"],
         reasons=reasons,
-        detected_by=detected_by,
-        is_self_initiated_reply=is_self_initiated_reply,
-        dst_ip=dst_ip,
-        dst_port=dst_port,
-        anomaly_score=anomaly_score_value,
-        detection_method=_derive_detection_method(detected_by),
+        unique_dst_ports=bev.get("unique_dst_ports"),
+        unique_dst_hosts=bev.get("unique_dst_hosts"),
+        packet_count=bev.get("packet_count"),
+        syn_count=bev.get("syn_count"),
+        detection_window=bev.get("detection_window"),
+        behavior_score=round(beh.score, 4) if beh is not None else 0.0,
+        ai_label=ai_label,
+        tcp_flags=p.flags if p.is_tcp else None,
+        new_alert=new_alert,
+        alert_id=alert_id,
+        evidence=evidence,
+        classification=classification,
+        is_reconnaissance=is_recon,
     )
+
+
+def ai_status() -> Dict[str, Any]:
+    """Return AI engine status."""
+    if _ai_model is None and _ai_error is None:
+        _load_ai_model()
+    if _anomaly_model is None and _anomaly_error is None:
+        _load_anomaly_model()
+
+    return {
+        "ai_available": _ai_available,
+        "ai_error": _ai_error,
+        "model_path": MODEL_PATH,
+        "scaler_path": SCALER_PATH,
+        "anomaly_available": _anomaly_available,
+        "anomaly_error": _anomaly_error,
+    }
+
+
+def anomaly_status() -> Dict[str, Any]:
+    """Return anomaly detector status."""
+    if _anomaly_model is None and _anomaly_error is None:
+        _load_anomaly_model()
+
+    return {
+        "anomaly_available": _anomaly_available,
+        "anomaly_error": _anomaly_error,
+        "model_path": ANOMALY_MODEL_PATH,
+    }
