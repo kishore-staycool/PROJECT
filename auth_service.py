@@ -24,8 +24,8 @@ SESSION_TTL_SECONDS = 12 * 3600
 DEFAULT_NOTIFICATION_PREFERENCES = {
     "critical_enabled": True,
     "high_enabled": True,
-    "medium_enabled": False,
-    "low_enabled": False,
+    "medium_enabled": True,
+    "low_enabled": True,
     "firewall_enabled": True,
     "system_enabled": True,
 }
@@ -131,8 +131,8 @@ class AuthStore:
                     user_id INTEGER PRIMARY KEY,
                     critical_enabled INTEGER NOT NULL DEFAULT 1,
                     high_enabled INTEGER NOT NULL DEFAULT 1,
-                    medium_enabled INTEGER NOT NULL DEFAULT 0,
-                    low_enabled INTEGER NOT NULL DEFAULT 0,
+                    medium_enabled INTEGER NOT NULL DEFAULT 1,
+                    low_enabled INTEGER NOT NULL DEFAULT 1,
                     firewall_enabled INTEGER NOT NULL DEFAULT 1,
                     system_enabled INTEGER NOT NULL DEFAULT 1,
                     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE

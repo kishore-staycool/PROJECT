@@ -1087,13 +1087,31 @@ class _BehaviorEngine:
 
     @staticmethod
     def _sustained_hot(h: _Host, cur: int, hot_pkts: float, hot_bytes: float) -> int:
+        """Counts consecutive 1-second hot buckets, walking backward from `cur`.
+
+        BUG FIX: under a genuine, continuous flood, bursty packet processing
+        (capture backlog / GIL scheduling) can occasionally leave one 1-second
+        bucket empty even though the attacker never actually paused -- the
+        previous version treated ANY bucket gap as "the attack stopped" and
+        reset the streak to 0, which kept capping real sustained floods at
+        score<=0.50 via the DOS_MIN_SUSTAIN check in _eval_dos, regardless of
+        how long or how hard the flood actually ran. Now a single skipped
+        second is tolerated once per evaluation (not counted toward the
+        streak, but doesn't break it either); two or more consecutive missed
+        seconds still breaks the streak, since that's a real gap, not jitter.
+        """
         if not h.buckets or h.buckets[-1].sec < cur - 1:
             return 0
         count = 0
         expect: Optional[int] = None
+        gap_tolerated = False
         for b in reversed(h.buckets):
             if expect is not None and b.sec != expect:
-                break
+                if not gap_tolerated and b.sec == expect - 1:
+                    gap_tolerated = True
+                    expect = b.sec
+                else:
+                    break
             hot = b.tx_pkts >= hot_pkts or b.tx_bytes >= hot_bytes
             if b.sec == cur and not hot and count == 0:
                 expect = b.sec - 1  # current second is partial: it does not break a streak
@@ -1759,8 +1777,51 @@ def _fuse(beh: Optional[_Verdict], rule_score: float, rule_type: Optional[str], 
 
     n_layers = len(agreeing)
     beh_in = any(l[0] == "behavior" for l in agreeing)
-    if final >= ATTACK_MIN:
-        corroborated = n_layers >= 2 or (beh_in and beh is not None and beh.active >= 3)
+
+    # DoS/DDoS special case: trust the behavioral engine's own verdict outright,
+    # the same way PortScan is already special-cased elsewhere in this pipeline
+    # (RECON_LABELS) instead of being run through the generic multi-layer
+    # corroboration rule below. _eval_dos() already requires sums.tx_pkts >=
+    # DOS_MIN_PACKETS and a packet/byte rate meaningfully above this host's own
+    # adaptive floor before it returns a score at all -- a score this high
+    # (HIGH_RISK-or-above on the behavioral engine's own 0-1 scale) from that
+    # function is, on its own, a real single-source flood. Requiring a SECOND
+    # independent layer (rule/AI/anomaly) or 3-of-5 internal sub-signals on top
+    # of that was defeating real, high-volume attacks for reasons that have
+    # nothing to do with whether an attack is happening: flow-level rules get
+    # defeated by attacker source-port randomization (a flow_tracker artifact,
+    # not a sign of benign traffic), the AI model was trained on CICIDS2017's
+    # application-layer DoS tools (Hulk/GoldenEye/Slowloris) and may never
+    # score a raw SYN/ICMP flood as DoS at all, and "deviation" structurally
+    # can't fire until this host's baseline is warm. None of that means the
+    # flood isn't real.
+    dos_override = (
+        beh is not None and beh.attack_type in ("DoS", "DDoS") and beh.score >= 0.55
+    )
+    if dos_override:
+        final = max(final, ATTACK_MIN)
+        reasons.append(
+            f"DoS/DDoS behavioral verdict ({beh.score:.2f}) trusted directly, "
+            "bypassing multi-layer corroboration"
+        )
+    elif final >= ATTACK_MIN:
+        # BUG FIX: requiring 3 of _eval_dos's 5 sub-signals (volume, sustained,
+        # connections, concentration, deviation) to independently cross the
+        # 0.5 "active" bar was stricter than it looks. "deviation" can only
+        # ever be active once this host's adaptive baseline is "warm" (20+
+        # learned samples) -- for a fresh host (or right after a reset) it is
+        # always None, permanently removing one of the five candidates before
+        # the attack even starts. That left only 4 signals in play, and a
+        # perfectly real, high-volume, single-destination SYN flood could
+        # still land at exactly 2 active (e.g. volume + connections, with
+        # "sustained" lagging a second behind due to processing jitter) and
+        # get capped at HIGH_RISK forever, no matter how hard the attack ran.
+        # Two independently-derived signals agreeing (two different angles on
+        # the same flood: e.g. raw packet/byte rate AND SYN/connection
+        # pattern, or rate AND destination concentration) is already solid,
+        # non-coincidental corroboration for a single-source attack -- so the
+        # bar is 2, not 3.
+        corroborated = n_layers >= 2 or (beh_in and beh is not None and beh.active >= 2)
         if not beh_in and flow_pkts < ATTACK_MIN_FLOW_PACKETS:
             corroborated = False
         if not corroborated:

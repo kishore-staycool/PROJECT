@@ -21,8 +21,21 @@ from enum import Enum
 from functools import wraps
 from types import SimpleNamespace
 
-from flask import Flask, g, jsonify, render_template, request, session
 from dotenv import find_dotenv, load_dotenv
+
+# BUG FIX: this MUST run before any of this project's own modules are imported
+# below. Several of them (detect.py's DOS_PPS_FLOOR/DOS_MIN_PACKETS/etc.,
+# risk_engine.py's thresholds, and others) read os.environ at MODULE IMPORT
+# TIME to set their top-level constants. load_dotenv() was previously called
+# at the bottom of this import block (after `import detect`, `import
+# risk_engine`, etc. had already executed and already locked in their
+# defaults) -- so every IDPS_* value in .env was silently ignored by those
+# modules no matter what the file said or how many times the process was
+# restarted. Moving this call to the top, before any project import, is the
+# only way .env actually reaches them.
+load_dotenv(find_dotenv(usecwd=True))
+
+from flask import Flask, g, jsonify, render_template, request, session
 
 from auth_service import AuthStore, validate_email
 from email_verification import (
@@ -79,7 +92,6 @@ def _dashboard_severity(detect_severity: str) -> str:
     so scan/attack rows stop landing in UNCLASSIFIED."""
     return _SEVERITY_TO_RISK_LEVEL.get(str(detect_severity), "LOW")
 
-load_dotenv(find_dotenv(usecwd=True))
 auth_store = AuthStore(os.getenv("IDPS_AUTH_DB", "data/idps.db"))
 incident_email_notifier = IncidentEmailNotifier(auth_store)
 
@@ -446,6 +458,28 @@ def api_endpoints_detect():
         recommended_ip=recommended_ip,
         ambiguous=(len(usable) != 1),
     )
+
+
+@app.route("/api/detection/reset", methods=["POST"])
+@require_auth
+def api_detection_reset():
+    """Clear the behavioral engine's in-memory state (per-host adaptive
+    baselines, 1-second buckets, alert dedup table) for this process.
+
+    Added so a demo/test run can start from a clean adaptive baseline without
+    restarting the whole app -- repeated attack tests against the same
+    attacker IP slowly raise that host's learned "normal" packet rate (see
+    detect.py's _Baseline), which can make a later, equally real attack score
+    lower than an earlier identical one. This does not affect incidents,
+    firewall rules, or anything already recorded -- only detect.py's live
+    adaptive state.
+    """
+    try:
+        detect.reset_state()
+    except Exception as exc:
+        app.logger.exception("Failed to reset detection state")
+        return jsonify(error=str(exc)), 500
+    return jsonify(reset=True), 200
 
 
 @app.route("/api/endpoints", methods=["GET", "POST"])
@@ -1135,12 +1169,15 @@ class AIIDPSApplication:
             logger.exception("Live traffic recording failed")
 
     def handle_reconnaissance(self, detection, detection_record, protected_ip):
-        """Surface a RECONNAISSANCE detection (e.g. a port scan) without enforcement.
+        """Surface a RECONNAISSANCE detection (e.g. a port scan).
 
         Live Traffic rows already carry classification=RECONNAISSANCE. Here the scan event is
         kept up to date on the dashboard (one entry per scan), and once per event
         (detection.new_alert) a risk-history entry and a ``detection.reconnaissance`` event are
-        published. Reconnaissance creates no incident and triggers no policy or firewall action.
+        published, an email is sent, and a real incident is created/updated via
+        incident_manager -- so PortScan now shows up in Incidents/Alerts exactly like a
+        confirmed attack, while still triggering no policy evaluation or firewall action
+        (policy_action is always reported as MONITOR, firewall_status as NOT_APPLICABLE).
         Must never raise into the packet pipeline.
         """
         try:
@@ -1152,11 +1189,19 @@ class AIIDPSApplication:
             owner_user_id = getattr(match, "owner_user_id", None)
             behavior = (getattr(detection, "evidence", None) or {}).get("behavior") or {}
 
+            dashboard_severity = _dashboard_severity(detection.severity)
+            scaled_risk_score = round((detection.risk_score or 0.0) * 100.0, 3)
+
             record_risk_entry(
                 source_ip=str(detection.src_ip or ""),
                 destination_ip=str(detection.dst_ip or ""),
-                risk_score=detection.risk_score,
-                risk_level=detection.severity,
+                # detection.risk_score is detect.py's internal 0-1 fusion score;
+                # scale to the same 0-100 range confirmed attacks use (risk_engine.assess())
+                # so the Risk Score table/timeline is comparable across both.
+                risk_score=scaled_risk_score,
+                # translate detect.py's NORMAL/SUSPICIOUS/HIGH_RISK/ATTACK into the
+                # same NORMAL/LOW/MEDIUM/HIGH bucket vocabulary used everywhere else
+                risk_level=dashboard_severity,
                 protected_ip=protected_ip,
                 attack_type=detection.attack_type,
                 classification="RECONNAISSANCE",
@@ -1178,6 +1223,71 @@ class AIIDPSApplication:
                 protected_ip=protected_ip,
                 owner_user_id=owner_user_id,
             )
+
+            # Create/update a real incident for this scan, same mechanism
+            # confirmed attacks use, so it appears in /api/incidents (the
+            # Incidents and Alerts pages both read from there). Scans never
+            # go through risk_engine/policy_engine, so policy_action is
+            # reported as a fixed "MONITOR" and firewall_status as
+            # "NOT_APPLICABLE" -- a scan never results in a block.
+            incident, created = incident_manager.ingest_detection(
+                source_ip=detection.src_ip,
+                attack_type=detection.attack_type or "PortScan",
+                destination_ip=detection.dst_ip,
+                protocol=getattr(detection, "protocol", None),
+                destination_port=getattr(detection, "dst_port", None),
+                severity=dashboard_severity,
+                risk_score=scaled_risk_score,
+                ai_confidence=getattr(detection, "ai_score", None),
+                detection_methods=getattr(detection, "detected_by", None),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                detection_method=getattr(detection, "detection_method", "none"),
+                protected_ip=protected_ip,
+            )
+            incident_manager.update_outcome(
+                incident.incident_id,
+                severity=dashboard_severity,
+                risk_score=scaled_risk_score,
+                policy_action="MONITOR",
+                firewall_status="NOT_APPLICABLE",
+            )
+            self.record_incident(created)
+            incident_dict = incident_manager.get(incident.incident_id) or incident.to_dict()
+            record_dashboard_incident(incident_dict)
+            self.publish_event(
+                "incident.created" if created else "incident.updated",
+                **incident_dict,
+            )
+
+            # Reconnaissance creates no risk/policy object, so build a
+            # lightweight incident-shaped dict for the email body.
+            # detection.new_alert already rate-limits this (detect.py's own
+            # per-key alert cooldown), so no extra gating is needed here.
+            recon_incident = dict(incident_dict)
+            recon_incident.setdefault("src_ip", detection.src_ip)
+            recon_incident.setdefault("dst_ip", detection.dst_ip)
+            try:
+                delivered = incident_email_notifier.notify(
+                    protected_ip=protected_ip,
+                    severity=dashboard_severity,
+                    incident=recon_incident,
+                    policy_action="MONITOR",
+                    firewall_status="NOT_APPLICABLE",
+                )
+                if delivered:
+                    incident_manager.mark_alert_sent(incident.incident_id)
+                    self.publish_event(
+                        "alert.sent",
+                        incident_id=incident.incident_id,
+                        source_ip=detection.src_ip,
+                        destination_ip=detection.dst_ip,
+                        severity=dashboard_severity,
+                        attack_type=detection.attack_type,
+                        classification="RECONNAISSANCE",
+                        owner_user_id=owner_user_id,
+                    )
+            except Exception:
+                logger.exception("Reconnaissance email notification failed")
         except Exception:
             logger.exception("Reconnaissance handling failed")
 
@@ -1320,7 +1430,7 @@ class AIIDPSApplication:
 
             if not detection.is_attack:
                 # Reconnaissance (port scan) is neither NORMAL nor a confirmed attack: show it on
-                # the dashboard, but do not run risk/incident/policy/firewall for it.
+                # the dashboard, but do not run risk/policy/firewall for it.
                 if getattr(detection, "is_reconnaissance", False):
                     self.handle_reconnaissance(detection, detection_record, protected_ip)
                 self.record_packet_processed()

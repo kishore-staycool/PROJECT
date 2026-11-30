@@ -10,11 +10,25 @@ Produces numeric risk scores that are:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
 from detect import DetectionResult
+
+# Configurable via .env -- IDPS_BLOCK_THRESHOLD sets the HIGH cutoff (TEMP_BLOCK
+# fires at/above this score); IDPS_CRITICAL_THRESHOLD sets the CRITICAL cutoff
+# (full BLOCK). Both default to the original hardcoded values (75 / 90) when unset.
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+_HIGH_THRESHOLD = _env_float("IDPS_BLOCK_THRESHOLD", 75.0)
+_CRITICAL_THRESHOLD = _env_float("IDPS_CRITICAL_THRESHOLD", 90.0)
 
 
 class RiskLevel(str, Enum):
@@ -134,9 +148,9 @@ def _detection_method_score(detected_by: list[str] | None) -> float:
 
 
 def _risk_level_from_score(score: float) -> RiskLevel:
-    if score >= 90:
+    if score >= _CRITICAL_THRESHOLD:
         return RiskLevel.CRITICAL
-    if score >= 75:
+    if score >= _HIGH_THRESHOLD:
         return RiskLevel.HIGH
     if score >= 50:
         return RiskLevel.MEDIUM
