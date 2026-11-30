@@ -1673,7 +1673,7 @@ app.register_blueprint(
     create_runtime_observer_blueprint(require_auth, ids_app, event_bus, auth_store)
 )
 
-app.register_blueprint(create_settings_blueprint(require_auth))
+app.register_blueprint(create_settings_blueprint(require_auth, lambda: auth_store))
 app.register_blueprint(
     create_capture_session_blueprint(require_auth, context_provider=ids_app.capture_context)
 )

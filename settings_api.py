@@ -7,32 +7,37 @@ This module provides Flask blueprint for user settings management.
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from typing import Callable
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 logger = logging.getLogger(__name__)
 
 
-def create_settings_blueprint(require_auth: Callable) -> Blueprint:
-    """Create the settings API blueprint."""
+def create_settings_blueprint(require_auth: Callable, auth_store_provider: Callable) -> Blueprint:
+    """Create the settings API blueprint.
+
+    ``auth_store_provider`` returns the application's AuthStore. It is injected
+    by app.py because the previous ``from auth_store import auth_store`` named
+    a module that does not exist, so every /api/settings request raised
+    ImportError (HTTP 500).
+    """
 
     bp = Blueprint("settings", __name__, url_prefix="/api/settings")
 
     @bp.route("", methods=["GET", "PUT"])
     @require_auth
     def settings():
-        from flask import g
-        from auth_store import auth_store
-
+        auth_store = auth_store_provider()
         user_id = g.current_user["user_id"]
 
         if request.method == "GET":
             prefs = auth_store.get_notification_preferences(user_id)
             return jsonify(preferences=prefs)
 
-        # PUT: update preferences
-        payload = request.get_json(silent=True) or {}
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="request body must be a JSON object"), 400
         auth_store.update_notification_preferences(user_id, payload)
         prefs = auth_store.get_notification_preferences(user_id)
         return jsonify(preferences=prefs)
