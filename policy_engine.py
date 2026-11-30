@@ -1,11 +1,24 @@
-"""Policy engine for mapping risk to actions.
+"""Response policy: decide LOG / NOTIFY (alert) / TEMP_BLOCK / BLOCK per detection.
 
-This module decides what action to take (LOG, NOTIFY, BLOCK) based on
-risk level, detection method, and connection context.
+The decision is table-driven: ``RESPONSE_MATRIX`` below is the single source of
+truth (it is also what CHANGES_2.md and the dashboard document). Durations are
+overridable through environment variables. ``NOTIFY`` is the alert action
+(incident + e-mail); the dashboard labels it "ALERT".
+
+Escalation counters (per source IP, sliding window) live here, guarded by a
+lock and capped in size. Each call to ``evaluate`` counts as one event; the
+caller decides what an event is (app.py calls it once per new detect.py alert
+for reconnaissance and HIGH_RISK detections, and per packet for ATTACKs).
+
+The policy never changes what detect.py or risk_engine.py produce.
 """
 
 from __future__ import annotations
 
+import os
+import threading
+import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
@@ -21,15 +34,95 @@ class PolicyActionType(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
-# DoS/DDoS gets a permanent block regardless of risk score (see the
-# attack-type override in evaluate() below). duration_seconds=0 would be
-# ambiguous with "no block" in any future code that checks truthiness, so
-# a large, unambiguous value is used instead. Nothing in this codebase
-# currently auto-expires ANY block (firewall.py.execute() only creates/
-# verifies the rule; no scheduler ever calls remove_block()), so this is
-# "permanent" in the same practical sense every BLOCK/TEMP_BLOCK already is
-# -- the label is just now honest about it for DoS/DDoS specifically.
-PERMANENT_BLOCK_SECONDS = 10 * 365 * 24 * 3600  # 10 years
+BLOCK_ACTIONS = (PolicyActionType.BLOCK, PolicyActionType.TEMP_BLOCK)
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+# ---------------------------------------------------------------------------
+# The response matrix (one config object). Rows are evaluated in order; the
+# first row whose ``match`` applies decides.
+# ---------------------------------------------------------------------------
+RESPONSE_MATRIX: dict[str, dict[str, Any]] = {
+    "legitimate_response": {
+        "describe": "Legitimate response on a locally-initiated flow",
+        "action": PolicyActionType.LOG,
+    },
+    "anomaly_only": {
+        "describe": "Anomaly detector only (no rule/behaviour/AI agreement)",
+        "action": PolicyActionType.LOG,
+        "alert_at_or_above": RiskLevel.MEDIUM,   # NOTIFY when risk >= MEDIUM, never block
+    },
+    "reconnaissance": {
+        "describe": "PortScan (RECONNAISSANCE)",
+        "attack_types": {"PortScan"},
+        "action": PolicyActionType.NOTIFY,
+        "escalate": {
+            "count": 3, "window_seconds": 600.0, "action": PolicyActionType.TEMP_BLOCK,
+            "seconds": _env_seconds("IDPS_BLOCK_RECON_SECONDS", 600.0),
+        },
+    },
+    "dos": {
+        "describe": "DoS (ATTACK)",
+        "attack_types": {"DoS"}, "classification": "ATTACK",
+        "action": PolicyActionType.BLOCK,
+        "seconds": _env_seconds("IDPS_BLOCK_DOS_SECONDS", 3600.0),
+    },
+    "ddos": {
+        "describe": "DDoS (ATTACK): each offending source, subject to the rule cap",
+        "attack_types": {"DDoS"}, "classification": "ATTACK",
+        "action": PolicyActionType.BLOCK,
+        "seconds": _env_seconds("IDPS_BLOCK_DDOS_SECONDS", 1800.0),
+    },
+    "bruteforce": {
+        "describe": "BruteForce (ATTACK)",
+        "attack_types": {"BruteForce"}, "classification": "ATTACK",
+        "action": PolicyActionType.BLOCK,
+        "seconds": _env_seconds("IDPS_BLOCK_BRUTEFORCE_SECONDS", 3600.0),
+    },
+    "bruteforce_high_risk": {
+        "describe": "BruteForce HIGH_RISK (metadata-only, capped at 0.72)",
+        "attack_types": {"BruteForce"}, "classification": "HIGH_RISK",
+        "action": PolicyActionType.NOTIFY,
+        "escalate": {
+            "count": 2, "window_seconds": 600.0, "action": PolicyActionType.TEMP_BLOCK,
+            "seconds": _env_seconds("IDPS_BLOCK_BRUTEFORCE_ESCALATED_SECONDS", 900.0),
+        },
+    },
+    "corroborated_ai": {
+        "describe": "WebAttack / Bot / Infiltration",
+        "attack_types": {"WebAttack", "Bot", "Infiltration"},
+        "action": PolicyActionType.NOTIFY,
+        "corroborated_block": {
+            "min_ai_confidence": 0.90,
+            "non_ai_sources": {"rule", "behavior", "behaviour", "anomaly"},
+            "action": PolicyActionType.TEMP_BLOCK,
+            "seconds": _env_seconds("IDPS_BLOCK_CORROBORATED_SECONDS", 900.0),
+        },
+    },
+    "default": {
+        "describe": "Any other detection: MEDIUM or above alerts, LOW/INFO logs",
+        "action": PolicyActionType.LOG,
+        "alert_at_or_above": RiskLevel.MEDIUM,
+    },
+}
+
+_LEVEL_RANK = {
+    RiskLevel.UNKNOWN: 0, RiskLevel.INFO: 1, RiskLevel.LOW: 2,
+    RiskLevel.MEDIUM: 3, RiskLevel.HIGH: 4, RiskLevel.CRITICAL: 5,
+}
+# detect.py severity -> the risk level it implies on its own.
+_DETECT_SEVERITY_LEVEL = {
+    "NORMAL": RiskLevel.INFO, "SUSPICIOUS": RiskLevel.LOW,
+    "HIGH_RISK": RiskLevel.MEDIUM, "ATTACK": RiskLevel.HIGH,
+}
+MAX_TRACKED_SOURCES = 10_000
 
 
 @dataclass
@@ -39,6 +132,16 @@ class PolicyDecision:
     reason: str
     detection_method: str
     anomaly_score: Optional[float] = None
+    src_ip: Optional[str] = None
+    dst_ip: Optional[str] = None
+    attack_type: Optional[str] = None
+    classification: Optional[str] = None
+    escalated: bool = False
+    rule: Optional[str] = None
+
+    @property
+    def is_block(self) -> bool:
+        return self.action in BLOCK_ACTIONS
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,98 +150,170 @@ class PolicyDecision:
             "reason": self.reason,
             "detection_method": self.detection_method,
             "anomaly_score": self.anomaly_score,
+            "src_ip": self.src_ip,
+            "dst_ip": self.dst_ip,
+            "attack_type": self.attack_type,
+            "classification": self.classification,
+            "escalated": self.escalated,
+            "rule": self.rule,
         }
+
+
+class EscalationTracker:
+    """Per-(rule, source IP) event timestamps in a sliding window."""
+
+    def __init__(self, max_sources: int = MAX_TRACKED_SOURCES):
+        self._lock = threading.Lock()
+        self._events: OrderedDict[tuple[str, str], deque] = OrderedDict()
+        self._max = int(max_sources)
+
+    def record(self, rule: str, source_ip: str, window: float, now: float) -> int:
+        """Record one event and return how many fall inside the window."""
+        key = (rule, str(source_ip))
+        with self._lock:
+            events = self._events.get(key)
+            if events is None:
+                events = deque(maxlen=64)
+                self._events[key] = events
+            else:
+                self._events.move_to_end(key)
+            events.append(now)
+            while events and now - events[0] > window:
+                events.popleft()
+            while len(self._events) > self._max:
+                self._events.popitem(last=False)
+            return len(events)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._events)
+
+
+_tracker = EscalationTracker()
+
+
+def _classification(detection) -> str:
+    classification = str(getattr(detection, "classification", "") or "").upper()
+    if classification in ("ATTACK", "RECONNAISSANCE"):
+        return classification
+    severity = str(getattr(detection, "severity", "") or "").upper()
+    if severity in ("HIGH_RISK", "SUSPICIOUS"):
+        return severity
+    return "NORMAL"
+
+
+def _attack_type(detection) -> Optional[str]:
+    return getattr(detection, "attack_type", None) or getattr(detection, "suspected_attack_type", None)
+
+
+def _effective_level(risk: RiskAssessment, detection) -> RiskLevel:
+    level = risk.risk_level if isinstance(risk.risk_level, RiskLevel) else RiskLevel.UNKNOWN
+    implied = _DETECT_SEVERITY_LEVEL.get(str(getattr(detection, "severity", "") or "").upper())
+    if implied is not None and _LEVEL_RANK[implied] > _LEVEL_RANK[level]:
+        return implied
+    return level
+
+
+def _sources(detection) -> set[str]:
+    return {str(s).lower() for s in (getattr(detection, "detected_by", None) or [])}
 
 
 def evaluate(
     risk: RiskAssessment,
     detection: Optional[Any] = None,
+    now: Optional[float] = None,
 ) -> Optional[PolicyDecision]:
-    """Evaluate a policy decision from a risk assessment and detection.
-
-    This is a simplified policy:
-      - LOW risk -> LOG
-      - MEDIUM risk -> NOTIFY
-      - HIGH risk -> TEMP_BLOCK (e.g., 300 seconds)
-      - CRITICAL risk -> BLOCK (longer or indefinite)
-      - DoS/DDoS attack_type -> BLOCK (permanent), regardless of risk level
-
-    Legitimate responses should never reach HIGH/CRITICAL in a well-tuned system.
-    """
+    """Decide the response for one detection event (see RESPONSE_MATRIX)."""
     if risk is None:
         return None
+    now = time.time() if now is None else float(now)
+    m = RESPONSE_MATRIX
+    classification = _classification(detection) if detection is not None else "NORMAL"
+    attack_type = _attack_type(detection) if detection is not None else None
+    src_ip = getattr(detection, "src_ip", None) if detection is not None else None
+    level = _effective_level(risk, detection)
+    sources = _sources(detection) if detection is not None else set()
 
-    is_legit = getattr(detection, "is_legitimate_response", False) if detection else False
-    if is_legit:
+    def decide(rule: str, action: PolicyActionType, seconds: float, reason: str,
+               escalated: bool = False) -> PolicyDecision:
         return PolicyDecision(
-            action=PolicyActionType.LOG,
-            duration_seconds=0.0,
-            reason="Legitimate response on locally-initiated flow",
-            detection_method=risk.detection_method,
-            anomaly_score=risk.anomaly_score,
+            action=action, duration_seconds=float(seconds if action in BLOCK_ACTIONS else 0.0),
+            reason=reason, detection_method=risk.detection_method, anomaly_score=risk.anomaly_score,
+            src_ip=src_ip, dst_ip=getattr(detection, "dst_ip", None) if detection is not None else None,
+            attack_type=attack_type, classification=classification, escalated=escalated, rule=rule,
         )
 
-    # By the time a packet reaches here with attack_type DoS/DDoS, detect.py's
-    # own internal ATTACK_MIN fusion threshold has already confirmed a real,
-    # sustained flood (see detect.py's _BehaviorEngine DOS_MIN_SUSTAIN gate --
-    # process_packet() never even calls risk_engine.assess() for anything that
-    # hasn't already crossed that gate). So unlike other attack types, DoS/DDoS
-    # is always blocked permanently here, instead of being scaled by whatever
-    # HIGH/CRITICAL cutoff risk_engine happens to be configured with.
-    attack_type = getattr(detection, "attack_type", None) if detection else None
-    if attack_type in ("DoS", "DDoS"):
-        return PolicyDecision(
-            action=PolicyActionType.BLOCK,
-            duration_seconds=float(PERMANENT_BLOCK_SECONDS),
-            reason=f"{attack_type} attack confirmed -- permanent block",
-            detection_method=risk.detection_method,
-            anomaly_score=risk.anomaly_score,
-        )
+    def alert_or_log(rule: str, label: str) -> PolicyDecision:
+        threshold = m[rule]["alert_at_or_above"]
+        if _LEVEL_RANK[level] >= _LEVEL_RANK[threshold]:
+            return decide(rule, PolicyActionType.NOTIFY, 0, f"{label}: {level.value} risk, alert")
+        return decide(rule, PolicyActionType.LOG, 0, f"{label}: {level.value} risk, log only")
 
-    if risk.risk_level == RiskLevel.CRITICAL:
-        return PolicyDecision(
-            action=PolicyActionType.BLOCK,
-            duration_seconds=3600.0,
-            reason="Critical risk detected",
-            detection_method=risk.detection_method,
-            anomaly_score=risk.anomaly_score,
-        )
+    def escalating(rule: str) -> PolicyDecision:
+        row = m[rule]
+        esc = row["escalate"]
+        count = _tracker.record(rule, src_ip or "?", esc["window_seconds"], now)
+        window_min = int(esc["window_seconds"] // 60)
+        if count >= esc["count"]:
+            return decide(rule, esc["action"], esc["seconds"],
+                          f"{row['describe']}: {count} events from {src_ip} within {window_min} min "
+                          f"(>= {esc['count']}) -- temporary block", escalated=True)
+        return decide(rule, row["action"], 0,
+                      f"{row['describe']}: alert ({count}/{esc['count']} events within {window_min} min)")
 
-    if risk.risk_level == RiskLevel.HIGH:
-        return PolicyDecision(
-            action=PolicyActionType.TEMP_BLOCK,
-            duration_seconds=300.0,
-            reason="High risk detected",
-            detection_method=risk.detection_method,
-            anomaly_score=risk.anomaly_score,
-        )
+    if detection is not None and getattr(detection, "is_legitimate_response", False):
+        return decide("legitimate_response", PolicyActionType.LOG, 0, m["legitimate_response"]["describe"])
 
-    if risk.risk_level == RiskLevel.MEDIUM:
-        return PolicyDecision(
-            action=PolicyActionType.NOTIFY,
-            duration_seconds=0.0,
-            reason="Medium risk detected",
-            detection_method=risk.detection_method,
-            anomaly_score=risk.anomaly_score,
-        )
+    if (sources and sources <= {"anomaly"}) or attack_type == "Anomaly":
+        return alert_or_log("anomaly_only", "Anomaly only, never blocked")
 
-    return PolicyDecision(
-        action=PolicyActionType.LOG,
-        duration_seconds=0.0,
-        reason="Low or unknown risk",
-        detection_method=risk.detection_method,
-        anomaly_score=risk.anomaly_score,
-    )
+    for rule in ("reconnaissance", "dos", "ddos", "bruteforce", "bruteforce_high_risk", "corroborated_ai"):
+        row = m[rule]
+        if attack_type not in row["attack_types"]:
+            continue
+        if "classification" in row and row["classification"] != classification:
+            continue
+        if "escalate" in row:
+            return escalating(rule)
+        if "corroborated_block" in row:
+            gate = row["corroborated_block"]
+            ai = float(getattr(detection, "ai_score", 0.0) or 0.0)
+            agreeing = sorted(sources & gate["non_ai_sources"])
+            if ai >= gate["min_ai_confidence"] and agreeing:
+                return decide(rule, gate["action"], gate["seconds"],
+                              f"{attack_type}: AI confidence {ai:.2f} >= {gate['min_ai_confidence']:.2f} "
+                              f"corroborated by {', '.join(agreeing)} -- temporary block")
+            why = (f"AI confidence {ai:.2f} < {gate['min_ai_confidence']:.2f}" if ai < gate["min_ai_confidence"]
+                   else "no non-AI source agrees")
+            return decide(rule, row["action"], 0, f"{attack_type}: alert only ({why})")
+        minutes = int(row["seconds"] // 60)
+        return decide(rule, row["action"], row["seconds"], f"{row['describe']} confirmed -- block {minutes} min")
+
+    return alert_or_log("default", f"{attack_type or 'Detection'} ({classification})")
+
+
+def reset_escalation() -> None:
+    """Forget all escalation counters (tests / operator reset)."""
+    _tracker.clear()
 
 
 class _PolicyEngine:
-    """Thin wrapper so `policy_engine.evaluate(...)` reaches the real
-    evaluate() function above, instead of resolving to the PolicyDecision
-    dataclass itself (the original bug: policy_engine = PolicyDecision)."""
+    """``policy_engine.evaluate(...)`` reaches the module-level evaluate()."""
+
+    matrix = RESPONSE_MATRIX
 
     @staticmethod
-    def evaluate(risk: RiskAssessment, detection: Optional[Any] = None) -> Optional[PolicyDecision]:
-        return evaluate(risk, detection=detection)
+    def evaluate(risk: RiskAssessment, detection: Optional[Any] = None,
+                 now: Optional[float] = None) -> Optional[PolicyDecision]:
+        return evaluate(risk, detection=detection, now=now)
+
+    @staticmethod
+    def reset() -> None:
+        reset_escalation()
 
 
 policy_engine = _PolicyEngine()
