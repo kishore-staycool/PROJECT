@@ -59,14 +59,27 @@ def _data_root() -> Path:
     return root
 
 
+_prepared_db_paths: set[Path] = set()
+
+
 def _db_path() -> Path:
-    return _data_root() / "sessions.db"
+    root = Path(os.getenv("IDPS_CAPTURE_DIR", "data")) / _SESSION_DIR_NAME
+    path = root / "sessions.db"
+    if path not in _prepared_db_paths:
+        root.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_db_path(), timeout=30)
+    # Several DB calls happen per captured packet while a session is active.
+    # The directory mkdir and journal_mode=WAL (persistent in the DB file)
+    # are done once per database path instead of on every connection.
+    path = _db_path()
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if path not in _prepared_db_paths:
+        conn.execute("PRAGMA journal_mode=WAL")
+        _prepared_db_paths.add(path)
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -292,17 +305,24 @@ def start_session(user_id: int, context: dict | None = None) -> dict:
         session_dir.mkdir(parents=True, exist_ok=True)
         pcap_path = session_dir / "capture.pcap"
 
-        with _DB_LOCK, _db() as conn:
-            conn.execute(
-                "INSERT INTO sessions (session_id, user_id, started_at, status, pcap_path) "
-                "VALUES (?, ?, ?, 'ACTIVE', ?)",
-                (session_id, user_id, started_at, str(pcap_path)),
-            )
-            conn.commit()
+        # Open the PCAP first: if that fails no ACTIVE row is left behind that
+        # only start-up recovery would clean up.
+        pcap_writer = _PcapWriter(pcap_path)
+        try:
+            with _DB_LOCK, _db() as conn:
+                conn.execute(
+                    "INSERT INTO sessions (session_id, user_id, started_at, status, pcap_path) "
+                    "VALUES (?, ?, ?, 'ACTIVE', ?)",
+                    (session_id, user_id, started_at, str(pcap_path)),
+                )
+                conn.commit()
+        except Exception:
+            pcap_writer.close()
+            raise
 
         _active_sessions[session_id] = {
             "user_id": user_id,
-            "pcap_writer": _PcapWriter(pcap_path),
+            "pcap_writer": pcap_writer,
             "lock": threading.RLock(),
             "closed": False,
             "seen": 0,

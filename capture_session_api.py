@@ -16,6 +16,10 @@ from flask import Blueprint, g, jsonify, request, send_file
 
 import capture_session
 
+# Files up to this size are buffered (no open handle left on Windows, so a
+# concurrent delete still works); larger ones are streamed.
+STREAM_DOWNLOAD_THRESHOLD_BYTES = 32 * 1024 * 1024
+
 logger = logging.getLogger(__name__)
 
 
@@ -175,10 +179,15 @@ def create_capture_session_blueprint(require_auth, context_provider=None):
         if path is None:
             # Keep all unauthorized/nonexistent/invalid-file cases identical.
             return jsonify({"error": "file not found"}), 404
+        download_name = f"{session_id}-{path.name}"
+        if path.stat().st_size > STREAM_DOWNLOAD_THRESHOLD_BYTES:
+            # Large captures are streamed from disk instead of being read
+            # into memory in full for every download.
+            return send_file(path, as_attachment=True, download_name=download_name, conditional=False)
         return send_file(
             BytesIO(path.read_bytes()),
             as_attachment=True,
-            download_name=f"{session_id}-{path.name}",
+            download_name=download_name,
         )
 
     @blueprint.delete("/api/capture/sessions/<path:session_id>")
