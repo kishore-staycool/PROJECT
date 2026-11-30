@@ -14,3 +14,5 @@ dataset/
 *backup*.py
 *.backup.html
 benign_runtime_flows.csv
+tests/.tmp/
+_ecc_tmp/
