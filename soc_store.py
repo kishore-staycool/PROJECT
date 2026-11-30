@@ -6,13 +6,46 @@ retrieves SOC state with bounded queries and audit records.
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
+import logging
+import os
+import queue
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+# Growth limits for the events table (P5): rows older than the retention window
+# and rows beyond the newest MAX_EVENTS are purged by the background writer.
+RETENTION_DAYS = _env_number("IDPS_SOC_RETENTION_DAYS", 30)
+MAX_EVENTS = int(_env_number("IDPS_SOC_MAX_EVENTS", 200_000))
+WRITE_QUEUE_SIZE = 10_000
+WRITE_BATCH_SIZE = 500
+PURGE_EVERY_ROWS = 2_000
+PURGE_EVERY_SECONDS = 600
+
+
+def _like_escape(text: str) -> str:
+    """Escape LIKE wildcards so a search for '50%' or 'a_b' is literal."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_TEXT_SEARCH_CLAUSE = (
+    r"(event_type LIKE ? ESCAPE '\' OR attack_type LIKE ? ESCAPE '\' OR payload_json LIKE ? ESCAPE '\')"
+)
 
 DEFAULT_DB_PATH = "data/soc_events.db"
 CASE_STATUSES = {"OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"}
@@ -20,10 +53,19 @@ CASE_PRIORITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
 
 
 class SOCEventStore:
-    def __init__(self, db_path: str = DEFAULT_DB_PATH):
+    def __init__(self, db_path: str = DEFAULT_DB_PATH, *, retention_days: float = RETENTION_DAYS,
+                 max_events: int = MAX_EVENTS):
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.retention_days = retention_days
+        self.max_events = max_events
+        # Async write path (P4): events published on the packet thread are
+        # queued and inserted in batches by one background writer.
+        self._queue: queue.Queue = queue.Queue(maxsize=WRITE_QUEUE_SIZE)
+        self._writer: threading.Thread | None = None
+        self._writer_lock = threading.Lock()
+        self.dropped_events = 0
         self._initialize()
 
     @contextlib.contextmanager
@@ -73,6 +115,7 @@ class SOCEventStore:
                 CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
                 CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity);
                 CREATE INDEX IF NOT EXISTS idx_events_incident ON events(incident_id);
+                CREATE INDEX IF NOT EXISTS idx_events_ts_id ON events(timestamp DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS cases (
                     case_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -115,31 +158,127 @@ class SOCEventStore:
                 return payload[name]
         return None
 
-    def append_event(self, event) -> bool:
-        payload = dict(event.payload)
-        with self._lock, self._connect() as conn:
-            try:
-                conn.execute(
-                    """INSERT INTO events(
+    _INSERT_SQL = """INSERT INTO events(
                         event_id,event_type,timestamp,source_ip,destination_ip,protocol,
                         attack_type,severity,risk_score,action,incident_id,payload_json
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        event.event_id, event.event_type, float(event.timestamp),
-                        self._field(payload, "source_ip", "src_ip"),
-                        self._field(payload, "destination_ip", "dst_ip"),
-                        str(self._field(payload, "protocol") or ""),
-                        self._field(payload, "attack_type"),
-                        self._field(payload, "severity", "risk_level"),
-                        self._field(payload, "risk_score"),
-                        self._field(payload, "action", "policy_action"),
-                        self._field(payload, "incident_id"),
-                        json.dumps(payload, default=str, separators=(",", ":")),
-                    ),
-                )
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"""
+
+    def _event_row(self, event) -> tuple:
+        payload = dict(event.payload)
+        return (
+            event.event_id, event.event_type, float(event.timestamp),
+            self._field(payload, "source_ip", "src_ip"),
+            self._field(payload, "destination_ip", "dst_ip"),
+            str(self._field(payload, "protocol") or ""),
+            self._field(payload, "attack_type"),
+            self._field(payload, "severity", "risk_level"),
+            self._field(payload, "risk_score"),
+            self._field(payload, "action", "policy_action"),
+            self._field(payload, "incident_id"),
+            json.dumps(payload, default=str, separators=(",", ":")),
+        )
+
+    def append_event(self, event) -> bool:
+        """Synchronous insert. Returns False for a duplicate event_id."""
+        row = self._event_row(event)
+        with self._lock, self._connect() as conn:
+            try:
+                conn.execute(self._INSERT_SQL, row)
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    # ---- asynchronous write path (used by the event bus) -------------------
+    def enqueue_event(self, event) -> bool:
+        """Queue an event for the background writer; never blocks the caller.
+
+        The payload is serialised here (on the publisher's thread) so later
+        mutation of the payload by the caller cannot change what is stored.
+        Returns False if the queue is full and the event was dropped.
+        """
+        try:
+            row = self._event_row(event)
+        except Exception:
+            logger.exception("Failed to serialise SOC event %s", getattr(event, "event_id", "?"))
+            return False
+        self._ensure_writer()
+        try:
+            self._queue.put_nowait(row)
+            return True
+        except queue.Full:
+            self.dropped_events += 1
+            if self.dropped_events == 1 or self.dropped_events % 1000 == 0:
+                logger.warning("SOC event queue full; %d events dropped so far", self.dropped_events)
+            return False
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Block until every queued event is written (or timeout). For tests/shutdown."""
+        deadline = time.monotonic() + timeout
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def _ensure_writer(self) -> None:
+        if self._writer is not None and self._writer.is_alive():
+            return
+        with self._writer_lock:
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(target=self._writer_loop, name="soc-event-writer", daemon=True)
+                self._writer.start()
+
+    def _writer_loop(self) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute("PRAGMA synchronous=NORMAL")  # WAL + NORMAL: durable on app crash, fast commits
+        written_since_purge = 0
+        last_purge = 0.0
+        try:
+            while True:
+                batch = [self._queue.get()]
+                try:
+                    while len(batch) < WRITE_BATCH_SIZE:
+                        batch.append(self._queue.get_nowait())
+                except queue.Empty:
+                    pass
+                try:
+                    with self._lock, conn:
+                        # OR IGNORE: duplicate event_ids are skipped, as append_event() does.
+                        conn.executemany(self._INSERT_SQL.replace("INSERT INTO", "INSERT OR IGNORE INTO", 1), batch)
+                    written_since_purge += len(batch)
+                    now = time.monotonic()
+                    if written_since_purge >= PURGE_EVERY_ROWS or now - last_purge >= PURGE_EVERY_SECONDS:
+                        self._purge(conn)
+                        written_since_purge, last_purge = 0, now
+                except Exception:
+                    logger.exception("Failed to persist %d SOC events", len(batch))
+                finally:
+                    for _ in batch:
+                        self._queue.task_done()
+        finally:
+            conn.close()
+
+    def _purge(self, conn: sqlite3.Connection) -> int:
+        removed = 0
+        with self._lock, conn:
+            if self.retention_days and self.retention_days > 0:
+                cutoff = time.time() - self.retention_days * 86400
+                removed += conn.execute("DELETE FROM events WHERE timestamp < ?", (cutoff,)).rowcount
+            if self.max_events and self.max_events > 0:
+                # keep the newest max_events rows by event time (uses idx_events_ts_id)
+                removed += conn.execute(
+                    "DELETE FROM events WHERE id IN (SELECT id FROM events "
+                    "ORDER BY timestamp DESC, id DESC LIMIT -1 OFFSET ?)",
+                    (self.max_events,),
+                ).rowcount
+        if removed:
+            logger.info("SOC event retention removed %d rows", removed)
+        return removed
+
+    def purge_expired(self) -> int:
+        """Apply the retention window / row cap now. Returns rows removed."""
+        with self._connect() as conn:
+            return self._purge(conn)
 
     def search(self, *, query: str = "", source_ip: str | None = None,
                severity: str | None = None, event_type: str | None = None,
@@ -161,8 +300,8 @@ class SOCEventStore:
         if until is not None:
             clauses.append("timestamp <= ?"); args.append(float(until))
         if query:
-            clauses.append("(event_type LIKE ? OR attack_type LIKE ? OR payload_json LIKE ?)")
-            needle = f"%{query}%"; args.extend([needle, needle, needle])
+            clauses.append(_TEXT_SEARCH_CLAUSE)
+            needle = f"%{_like_escape(query)}%"; args.extend([needle, needle, needle])
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         args.append(limit)
         with self._lock, self._connect() as conn:
@@ -196,8 +335,8 @@ class SOCEventStore:
         if event_type:
             clauses.append("event_type = ?"); args.append(event_type)
         if query:
-            clauses.append("(event_type LIKE ? OR attack_type LIKE ? OR payload_json LIKE ?)")
-            needle = f"%{query}%"; args.extend([needle, needle, needle])
+            clauses.append(_TEXT_SEARCH_CLAUSE)
+            needle = f"%{_like_escape(query)}%"; args.extend([needle, needle, needle])
         scope = []
         if ips:
             marks = ",".join("?" * len(ips))
@@ -379,3 +518,4 @@ class SOCEventStore:
 
 
 soc_event_store = SOCEventStore()
+atexit.register(soc_event_store.flush, 2.0)

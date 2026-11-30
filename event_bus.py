@@ -86,10 +86,14 @@ event_bus = EventBus()
 
 
 def _persist_event(event: IDPSEvent) -> None:
-    """Best-effort durable copy; SOC persistence must never stop packet processing."""
+    """Best-effort durable copy; SOC persistence must never stop packet processing.
+
+    Events are queued and written in batches by soc_store's background writer
+    (previously one SQLite connection + commit per event on the packet thread).
+    """
     try:
         from soc_store import soc_event_store
-        soc_event_store.append_event(event)
+        soc_event_store.enqueue_event(event)
     except Exception:
         logger.exception("Failed to persist SOC event %s", event.event_id)
 
