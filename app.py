@@ -45,7 +45,6 @@ from email_verification import (
 )
 from dashboard_state import (
     get_dashboard_snapshot,
-    get_firewall_blocks,
     get_live_traffic,
     get_risk_history,
     record_block,
@@ -70,7 +69,7 @@ from capture_session_api import create_capture_session_blueprint
 import detect
 import risk_engine
 from policy_engine import PolicyActionType, policy_engine
-from firewall import execute
+from firewall import FirewallStatus, firewall_manager
 from asset_inventory import asset_inventory
 from protected_endpoint_registry import ProtectedEndpointRegistry
 from connection_tracker import connection_tracker
@@ -91,6 +90,36 @@ def _dashboard_severity(detect_severity: str) -> str:
     NORMAL/LOW/MEDIUM/HIGH/CRITICAL buckets the dashboard expects,
     so scan/attack rows stop landing in UNCLASSIFIED."""
     return _SEVERITY_TO_RISK_LEVEL.get(str(detect_severity), "LOW")
+
+
+# Strength of a policy action; an incident keeps its strongest action.
+_POLICY_RANK = {"LOG": 0, "MONITOR": 0, "NOTIFY": 1, "TEMP_BLOCK": 2, "BLOCK": 3}
+FIREWALL_ALERT_ONLY = FirewallStatus.ALERT_ONLY.value
+DDOS_NOTE = (
+    "DDoS sources are blocked one IP at a time (30 min each, subject to the rule cap). "
+    "Spoofed source addresses make per-IP blocking only partially effective."
+)
+
+
+def _detection_level_risk(detection):
+    """Risk object for detections that never reach risk_engine.assess()
+    (reconnaissance and HIGH_RISK): the level comes from detect.py's own
+    severity and the score is detect.py's 0-1 fusion score on the 0-100 scale
+    used everywhere else. risk_engine itself is not called or changed."""
+    level = _dashboard_severity(getattr(detection, "severity", ""))
+    try:
+        risk_level = risk_engine.RiskLevel(level)
+    except ValueError:
+        risk_level = risk_engine.RiskLevel.INFO
+    return risk_engine.RiskAssessment(
+        risk_score=round((getattr(detection, "risk_score", 0.0) or 0.0) * 100.0, 3),
+        risk_level=risk_level,
+        threat_intel_score=0.0,
+        behavior_score=float(getattr(detection, "behavior_score", 0.0) or 0.0),
+        asset_criticality="MEDIUM",
+        detection_method=getattr(detection, "detection_method", "none") or "none",
+        anomaly_score=getattr(detection, "anomaly_score", None),
+    )
 
 MODELS_LOADING_MESSAGE = "AI models loading"
 _model_warmup_lock = threading.Lock()
@@ -468,21 +497,137 @@ def api_live_traffic():
         return jsonify(error="live traffic unavailable"), 503
 
 
+_INCIDENT_STATUSES = ("active", "resolved", "all")
+_SEVERITY_KEYS = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+_INCIDENT_LIST_MAX = 1000
+
+
+def _severity_counts(items) -> dict:
+    counts = {key: 0 for key in _SEVERITY_KEYS}
+    for item in items:
+        key = str(item.get("severity") or "").upper()
+        if key in counts:
+            counts[key] += 1
+    return counts
+
+
+def _incident_query_args():
+    """(status, since, limit) from the query string, or an error response."""
+    status = (request.args.get("status") or "active").strip().lower()
+    if status not in _INCIDENT_STATUSES:
+        return None, (jsonify(error="status must be active, resolved or all"), 400)
+    since = None
+    if request.args.get("since") not in (None, ""):
+        try:
+            since = float(request.args["since"])
+        except ValueError:
+            return None, (jsonify(error="since must be an epoch timestamp"), 400)
+        if since != since or since in (float("inf"), float("-inf")):
+            return None, (jsonify(error="since must be an epoch timestamp"), 400)
+    try:
+        limit = int(request.args.get("limit", 500))
+    except ValueError:
+        return None, (jsonify(error="limit must be an integer"), 400)
+    if not 1 <= limit <= _INCIDENT_LIST_MAX:
+        return None, (jsonify(error=f"limit must be between 1 and {_INCIDENT_LIST_MAX}"), 400)
+    return (status, since, limit), None
+
+
 @app.get("/api/incidents")
 @require_auth
 def api_incidents():
     try:
         protected_ips = current_user_protected_ips()
         user_id = g.current_user["user_id"]
-        incidents = [
+        if not any(key in request.args for key in ("status", "since", "limit")):
+            # Unchanged contract for existing callers: ACTIVE incidents only.
+            incidents = [
+                incident
+                for incident in incident_manager.list_active()
+                if incident_visible_to_user(incident, protected_ips, user_id)
+            ]
+            return jsonify(incidents=incidents)
+
+        args, error = _incident_query_args()
+        if error:
+            return error
+        status, since, limit = args
+        visible = [
             incident
-            for incident in incident_manager.list_active()
+            for incident in incident_manager.list_incidents("all")
             if incident_visible_to_user(incident, protected_ips, user_id)
         ]
-        return jsonify(incidents=incidents)
+        incidents = [
+            incident for incident in visible
+            if (status == "all" or incident["status"].lower() == status)
+            and (since is None or max(incident["last_seen"], incident.get("reopened_at") or 0) >= since)
+        ][:limit]
+        day_ago = time.time() - 86400
+        active = [incident for incident in visible if incident["status"] == "ACTIVE"]
+        last_day = [incident for incident in visible if incident["last_seen"] >= day_ago]
+        summary = {
+            "active": _severity_counts(active),
+            "last_24h": _severity_counts(last_day),
+            "active_total": len(active),
+            "last_24h_total": len(last_day),
+            "resolved_total": sum(1 for incident in visible if incident["status"] == "RESOLVED"),
+        }
+        return jsonify(incidents=incidents, summary=summary, status=status)
     except Exception:
         app.logger.exception("Failed to list incidents")
         return jsonify(error="incidents unavailable"), 503
+
+
+def _visible_incident(incident_id: str):
+    incident = incident_manager.get(incident_id)
+    if incident is None or not incident_visible_to_user(
+        incident, current_user_protected_ips(), g.current_user["user_id"]
+    ):
+        return None
+    return incident
+
+
+@app.post("/api/incidents/<incident_id>/resolve")
+@require_auth
+def api_incident_resolve(incident_id):
+    if _visible_incident(incident_id) is None:
+        return jsonify(error="incident not found"), 404
+    incident = incident_manager.resolve(incident_id)
+    record_dashboard_incident(incident)
+    AIIDPSApplication.publish_event("incident.resolved", **incident)
+    return jsonify(incident=incident)
+
+
+@app.post("/api/incidents/<incident_id>/reopen")
+@require_auth
+def api_incident_reopen(incident_id):
+    if _visible_incident(incident_id) is None:
+        return jsonify(error="incident not found"), 404
+    incident, error = incident_manager.reopen(incident_id)
+    if error:
+        return jsonify(error=error), 409
+    record_dashboard_incident(incident)
+    AIIDPSApplication.publish_event("incident.reopened", **incident)
+    return jsonify(incident=incident)
+
+
+@app.post("/api/incidents/archive-resolved")
+@require_auth
+def api_incidents_archive_resolved():
+    payload = json_body(request.get_json(silent=True))
+    raw_days = payload.get("days", request.args.get("days", 7))
+    try:
+        days = float(raw_days)
+    except (TypeError, ValueError):
+        return jsonify(error="days must be a number"), 400
+    if not 0 <= days <= 3650:
+        return jsonify(error="days must be between 0 and 3650"), 400
+    protected_ips = current_user_protected_ips()
+    user_id = g.current_user["user_id"]
+    archived = incident_manager.archive_resolved(
+        days, predicate=lambda incident: incident_visible_to_user(incident, protected_ips, user_id)
+    )
+    return jsonify(archived=archived, days=days)
 
 
 INTERFACE_CACHE_TTL_SECONDS = 10.0
@@ -787,15 +932,121 @@ def api_risk_history():
         return jsonify(error="risk history unavailable"), 503
 
 
+def _block_visible_to_user(block: dict, protected_ips, user_id) -> bool:
+    if block.get("created_by") is not None:
+        return str(block["created_by"]) == str(user_id)
+    if block.get("protected_ip") in protected_ips:
+        return True
+    incident = incident_manager.get(block["incident_id"]) if block.get("incident_id") else None
+    return bool(incident and incident_visible_to_user(incident, protected_ips, user_id))
+
+
+def _block_view(block: dict) -> dict:
+    """Firewall-manager record plus the keys /api/firewall/blocks always had."""
+    view = dict(block)
+    status = block["status"]
+    view.update(
+        timestamp=block["created_at"],
+        source_ip=block["ip"],
+        destination_ip=block.get("protected_ip"),
+        action="MANUAL_BLOCK" if block.get("created_by") is not None else "BLOCK",
+        firewall_status=status,
+        verified=status == FirewallStatus.BLOCKED.value,
+        error=block.get("detail") if status == FirewallStatus.FAILED.value else None,
+    )
+    return view
+
+
+def _visible_blocks():
+    protected_ips = current_user_protected_ips()
+    user_id = g.current_user["user_id"]
+    return [
+        _block_view(block)
+        for block in firewall_manager.list_blocks()
+        if _block_visible_to_user(block, protected_ips, user_id)
+    ]
+
+
 @app.get("/api/firewall/blocks")
 @require_auth
 def api_firewall_blocks():
     try:
-        protected_ips = current_user_protected_ips()
-        return jsonify(blocks=get_firewall_blocks(protected_ips=protected_ips))
+        return jsonify(blocks=_visible_blocks())
     except Exception:
         app.logger.exception("Failed to list firewall blocks")
         return jsonify(error="firewall blocks unavailable"), 503
+
+
+@app.get("/api/firewall/status")
+@require_auth
+def api_firewall_status():
+    try:
+        status = firewall_manager.status()
+        status["ddos_note"] = DDOS_NOTE
+        return jsonify(status)
+    except Exception:
+        app.logger.exception("Failed to read firewall status")
+        return jsonify(error="firewall status unavailable"), 503
+
+
+def _payload_ip(payload):
+    try:
+        return str(ipaddress.ip_address(str(payload.get("ip", "")).strip()))
+    except ValueError:
+        return None
+
+
+@app.post("/api/firewall/unblock")
+@require_auth
+def api_firewall_unblock():
+    ip = _payload_ip(json_body(request.get_json(silent=True)))
+    if ip is None:
+        return jsonify(error="a valid ip is required"), 400
+    if not any(b["ip"] == ip and b["active"] for b in _visible_blocks()):
+        return jsonify(error="no active block for this IP"), 404
+    result = firewall_manager.unblock_ip(ip)
+    if result.status not in (FirewallStatus.UNBLOCKED, FirewallStatus.PENDING):
+        return jsonify(error=result.detail, result=result.to_dict()), 409
+    return jsonify(result=result.to_dict())
+
+
+MANUAL_BLOCK_MAX_MINUTES = 7 * 24 * 60
+
+
+@app.post("/api/firewall/block")
+@require_auth
+def api_firewall_block():
+    payload = json_body(request.get_json(silent=True))
+    ip = _payload_ip(payload)
+    if ip is None:
+        return jsonify(error="a valid ip is required"), 400
+    try:
+        minutes = int(payload.get("minutes", 60))
+    except (TypeError, ValueError):
+        return jsonify(error="minutes must be an integer"), 400
+    if not 1 <= minutes <= MANUAL_BLOCK_MAX_MINUTES:
+        return jsonify(error=f"minutes must be between 1 and {MANUAL_BLOCK_MAX_MINUTES}"), 400
+    reason = str(payload.get("reason") or "manual block").strip()[:200]
+    incident_id = payload.get("incident_id")
+    incident = _visible_incident(str(incident_id)) if incident_id else None
+    result = firewall_manager.block_ip(
+        ip, minutes * 60, f"Manual block: {reason}",
+        incident_id=incident["incident_id"] if incident else None,
+        attack_type=incident.get("attack_type") if incident else None,
+        created_by=g.current_user["user_id"],
+    )
+    if incident and result.applied:
+        incident_manager.update_outcome(
+            incident["incident_id"], firewall_status=result.status.value,
+            blocked_until=result.expires_at, firewall_detail=result.detail,
+        )
+    AIIDPSApplication.publish_event(
+        "firewall.manual_block", source_ip=ip, status=result.status.value, detail=result.detail,
+        minutes=minutes, owner_user_id=g.current_user["user_id"],
+    )
+    if not result.applied:
+        return jsonify(error=result.detail or result.status.value, result=result.to_dict()), 409
+    return jsonify(result=result.to_dict())
 
 
 @app.route("/api/preferences/notifications", methods=["GET", "PUT"])
@@ -1390,13 +1641,7 @@ class AIIDPSApplication:
                 anomaly_score=getattr(detection, "anomaly_score", None),
                 detection_method=getattr(detection, "detection_method", "none"),
                 protected_ip=protected_ip,
-            )
-            incident_manager.update_outcome(
-                incident.incident_id,
-                severity=dashboard_severity,
-                risk_score=scaled_risk_score,
-                policy_action="MONITOR",
-                firewall_status="NOT_APPLICABLE",
+                classification="RECONNAISSANCE",
             )
             self.record_incident(created)
             incident_dict = incident_manager.get(incident.incident_id) or incident.to_dict()
@@ -1406,38 +1651,200 @@ class AIIDPSApplication:
                 **incident_dict,
             )
 
-            # Reconnaissance creates no risk/policy object, so build a
-            # lightweight incident-shaped dict for the email body.
-            # detection.new_alert already rate-limits this (detect.py's own
-            # per-key alert cooldown), so no extra gating is needed here.
-            recon_incident = dict(incident_dict)
-            recon_incident.setdefault("src_ip", detection.src_ip)
-            recon_incident.setdefault("dst_ip", detection.dst_ip)
-            try:
-                self.dispatch_alert(
-                    incident.incident_id,
-                    dashboard_severity,
-                    dict(
-                        protected_ip=protected_ip,
-                        severity=dashboard_severity,
-                        incident=recon_incident,
-                        policy_action="MONITOR",
-                        firewall_status="NOT_APPLICABLE",
-                    ),
-                    dict(
-                        incident_id=incident.incident_id,
-                        source_ip=detection.src_ip,
-                        destination_ip=detection.dst_ip,
-                        severity=dashboard_severity,
-                        attack_type=detection.attack_type,
-                        classification="RECONNAISSANCE",
-                        owner_user_id=owner_user_id,
-                    ),
-                )
-            except Exception:
-                logger.exception("Reconnaissance email notification failed")
+            # One policy event per new detect.py alert (detection.new_alert):
+            # alert, and a temporary block after repeated scans (see
+            # policy_engine.RESPONSE_MATRIX["reconnaissance"]).
+            self.respond(
+                detection,
+                _detection_level_risk(detection),
+                incident,
+                severity=dashboard_severity,
+                protected_ip=protected_ip,
+                owner_user_id=owner_user_id,
+                alert_event=dict(
+                    incident_id=incident.incident_id,
+                    source_ip=detection.src_ip,
+                    destination_ip=detection.dst_ip,
+                    severity=dashboard_severity,
+                    attack_type=detection.attack_type,
+                    classification="RECONNAISSANCE",
+                    owner_user_id=owner_user_id,
+                ),
+            )
         except Exception:
             logger.exception("Reconnaissance handling failed")
+
+    def handle_high_risk(self, detection, protected_ip):
+        """Surface a HIGH_RISK detection (not ATTACK, not reconnaissance).
+
+        detect.py reports these with attack_type=None and the label in
+        suspected_attack_type; nothing about the detection is changed here.
+        Like reconnaissance, one incident/policy event is produced per new
+        detect.py alert (detection.new_alert), not per packet. Must never
+        raise into the packet pipeline.
+        """
+        try:
+            if not getattr(detection, "new_alert", False):
+                return
+            match = self.resolve_protected_match(detection.src_ip, detection.dst_ip)
+            owner_user_id = getattr(match, "owner_user_id", None)
+            protected_ip = getattr(match, "protected_ip", None) or protected_ip
+            risk = _detection_level_risk(detection)
+            severity = risk.risk_level.value
+            attack_type = getattr(detection, "suspected_attack_type", None) or "Suspicious"
+            record_risk_entry(
+                source_ip=str(detection.src_ip or ""),
+                destination_ip=str(detection.dst_ip or ""),
+                risk_score=risk.risk_score,
+                risk_level=severity,
+                protected_ip=protected_ip,
+                attack_type=attack_type,
+                classification="HIGH_RISK",
+            )
+            incident, created = incident_manager.ingest_detection(
+                source_ip=detection.src_ip,
+                attack_type=attack_type,
+                destination_ip=detection.dst_ip,
+                protocol=getattr(detection, "protocol", None),
+                destination_port=getattr(detection, "dst_port", None),
+                severity=severity,
+                risk_score=risk.risk_score,
+                ai_confidence=getattr(detection, "ai_score", None),
+                detection_methods=getattr(detection, "detected_by", None),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                detection_method=getattr(detection, "detection_method", "none"),
+                protected_ip=protected_ip,
+                classification="HIGH_RISK",
+            )
+            self.record_incident(created)
+            incident_dict = incident_manager.get(incident.incident_id) or incident.to_dict()
+            record_dashboard_incident(incident_dict)
+            self.publish_event(
+                "incident.created" if created else "incident.updated",
+                **incident_dict,
+            )
+            self.respond(
+                detection,
+                risk,
+                incident,
+                severity=severity,
+                protected_ip=protected_ip,
+                owner_user_id=owner_user_id,
+                alert_event=dict(
+                    incident_id=incident.incident_id,
+                    source_ip=detection.src_ip,
+                    destination_ip=detection.dst_ip,
+                    severity=severity,
+                    attack_type=attack_type,
+                    classification="HIGH_RISK",
+                    owner_user_id=owner_user_id,
+                ),
+            )
+        except Exception:
+            logger.exception("High-risk detection handling failed")
+
+    def respond(self, detection, risk, incident, *, severity, protected_ip, owner_user_id, alert_event):
+        """Policy -> firewall -> incident outcome -> e-mail, for one detection event.
+
+        Shared by confirmed attacks, reconnaissance and HIGH_RISK detections.
+        Firewall work is queued (firewall_manager never waits on netsh) and
+        e-mail is sent off-thread. E-mail: at most one per incident per
+        severity, plus one when a block happens. Returns (policy, fw_result).
+        """
+        incident_id = incident.incident_id
+        policy = policy_engine.evaluate(risk, detection=detection)
+        if policy is None:
+            return None, None
+        policy_action = policy.action.value
+        try:
+            record_policy(detection.to_dict(), risk.to_dict(), policy.to_dict())
+        except Exception:
+            logger.exception("Policy recording failed")
+
+        self.publish_event(
+            "policy.evaluated",
+            incident_id=incident_id,
+            source_ip=getattr(detection, "src_ip", None),
+            destination_ip=getattr(detection, "dst_ip", None),
+            action=policy_action,
+            duration_seconds=policy.duration_seconds,
+            reason=policy.reason,
+            attack_type=policy.attack_type,
+            classification=policy.classification,
+            escalated=policy.escalated,
+            detection_method=getattr(detection, "detection_method", "none"),
+            anomaly_score=getattr(detection, "anomaly_score", None),
+            owner_user_id=owner_user_id,
+        )
+
+        fw = None
+        if policy.is_block and policy.src_ip:
+            fw = firewall_manager.block_ip(
+                policy.src_ip, policy.duration_seconds, policy.reason,
+                incident_id=incident_id, attack_type=policy.attack_type, protected_ip=protected_ip,
+            )
+            firewall_status = fw.status.value
+        elif policy.src_ip in firewall_manager.active_ips():
+            firewall_status = None  # still blocked by an earlier decision: keep that state
+        else:
+            firewall_status = FIREWALL_ALERT_ONLY
+
+        current = incident_manager.get(incident_id) or {}
+        weaker = _POLICY_RANK.get(policy_action, 0) < _POLICY_RANK.get(current.get("policy_action") or "LOG", 0)
+        incident_manager.update_outcome(
+            incident_id,
+            severity=severity,
+            risk_score=getattr(risk, "risk_score", None),
+            policy_action=None if weaker else policy_action,
+            policy_reason=None if weaker else policy.reason,
+            firewall_status=firewall_status,
+            firewall_detail=fw.detail if fw is not None else None,
+            blocked_until=fw.expires_at if fw is not None and fw.applied else None,
+            escalated=policy.escalated,
+            classification=policy.classification,
+        )
+        incident_dict = incident_manager.get(incident_id) or incident.to_dict()
+        record_dashboard_incident(incident_dict)
+
+        if fw is not None and fw.new:
+            self.publish_event(
+                "firewall.action",
+                incident_id=incident_id,
+                source_ip=policy.src_ip,
+                destination_ip=getattr(detection, "dst_ip", None),
+                action=policy_action,
+                status=fw.status.value,
+                executed=fw.status is FirewallStatus.BLOCKED,
+                detail=fw.detail,
+                expires_at=fw.expires_at,
+                mode=fw.mode,
+                detection_method=getattr(detection, "detection_method", "none"),
+                anomaly_score=getattr(detection, "anomaly_score", None),
+                owner_user_id=owner_user_id,
+            )
+            block_detection = dict(detection.to_dict(), protected_ip=protected_ip)
+            record_block(
+                block_detection, policy.to_dict(), firewall_status=fw.status.value,
+                verified=fw.status is FirewallStatus.BLOCKED,
+                error=fw.detail if fw.status is FirewallStatus.FAILED else None,
+            )
+
+        notify = dict(
+            protected_ip=protected_ip,
+            severity=severity,
+            incident=incident_dict,
+            policy_action=incident_dict.get("policy_action") or policy_action,
+            firewall_status=incident_dict.get("firewall_status") or FIREWALL_ALERT_ONLY,
+        )
+        try:
+            block_done = fw is not None and fw.status in (FirewallStatus.BLOCKED, FirewallStatus.DRY_RUN)
+            if block_done and incident_manager.claim_block_alert(incident_id):
+                self.dispatch_alert(incident_id, "BLOCK", notify, alert_event)
+            elif policy.action is not PolicyActionType.LOG and incident_manager.claim_alert(incident_id):
+                self.dispatch_alert(incident_id, severity, notify, alert_event)
+        except Exception:
+            logger.exception("Incident e-mail dispatch failed")
+        return policy, fw
 
     def process_packet(self, packet):
         self.record_packet_received()
@@ -1580,6 +1987,8 @@ class AIIDPSApplication:
                 # the dashboard, but do not run risk/policy/firewall for it.
                 if getattr(detection, "is_reconnaissance", False):
                     self.handle_reconnaissance(detection, detection_record, protected_ip)
+                elif str(getattr(detection, "severity", "")) == "HIGH_RISK":
+                    self.handle_high_risk(detection, protected_ip)
                 self.record_packet_processed()
                 return
 
@@ -1675,6 +2084,7 @@ class AIIDPSApplication:
                 anomaly_score=getattr(detection, "anomaly_score", None),
                 detection_method=getattr(detection, "detection_method", "none"),
                 protected_ip=protected_ip,
+                classification=getattr(detection, "classification", None) or "ATTACK",
             )
 
             self.record_incident(created)
@@ -1693,88 +2103,30 @@ class AIIDPSApplication:
                 **incident_dict,
             )
 
-            policy = policy_engine.evaluate(risk, detection=detection)
+            policy, fw = self.respond(
+                detection,
+                risk,
+                incident,
+                severity=severity,
+                protected_ip=protected_ip,
+                owner_user_id=owner_user_id,
+                alert_event=dict(
+                    incident_id=incident.incident_id,
+                    source_ip=source_ip,
+                    destination_ip=destination_ip,
+                    severity=severity,
+                    detection_method=getattr(detection, "detection_method", "none"),
+                    anomaly_score=getattr(detection, "anomaly_score", None),
+                    owner_user_id=owner_user_id,
+                ),
+            )
             if policy is None:
                 self.record_packet_processed()
                 return
 
-            record_policy(detection.to_dict(), risk.to_dict(), policy.to_dict())
-
-            policy_action = getattr(
-                getattr(policy, "action", None), "value", "UNKNOWN"
-            ) or "UNKNOWN"
-
-            self.publish_event(
-                "policy.evaluated",
-                incident_id=incident.incident_id,
-                source_ip=source_ip,
-                destination_ip=destination_ip,
-                action=policy_action,
-                duration_seconds=getattr(policy, "duration_seconds", 0),
-                detection_method=getattr(detection, "detection_method", "none"),
-                anomaly_score=getattr(detection, "anomaly_score", None),
-                owner_user_id=owner_user_id,
-            )
-
-            executed = execute(policy)
-            firewall_status = (
-                "BLOCKED"
-                if executed
-                and policy.action in (PolicyActionType.BLOCK, PolicyActionType.TEMP_BLOCK)
-                else "NOT_BLOCKED"
-            )
-
-            incident_manager.update_outcome(
-                incident.incident_id,
-                severity=severity,
-                risk_score=getattr(risk, "risk_score", None),
-                policy_action=policy_action,
-                firewall_status=firewall_status,
-            )
-
-            self.publish_event(
-                "firewall.action",
-                incident_id=incident.incident_id,
-                source_ip=source_ip,
-                destination_ip=destination_ip,
-                action=policy_action,
-                status=firewall_status,
-                executed=bool(executed),
-                detection_method=getattr(detection, "detection_method", "none"),
-                anomaly_score=getattr(detection, "anomaly_score", None),
-                owner_user_id=owner_user_id,
-            )
-
-            if (
-                executed
-                and policy.action in (PolicyActionType.BLOCK, PolicyActionType.TEMP_BLOCK)
-            ):
-                record_block(detection.to_dict(), policy.to_dict())
-
-            if incident_manager.should_send_alert(incident.incident_id):
-                self.dispatch_alert(
-                    incident.incident_id,
-                    severity,
-                    dict(
-                        protected_ip=protected_ip,
-                        severity=severity,
-                        incident=incident_dict,
-                        policy_action=policy_action,
-                        firewall_status=firewall_status,
-                    ),
-                    dict(
-                        incident_id=incident.incident_id,
-                        source_ip=source_ip,
-                        destination_ip=destination_ip,
-                        severity=severity,
-                        detection_method=getattr(detection, "detection_method", "none"),
-                        anomaly_score=getattr(detection, "anomaly_score", None),
-                        owner_user_id=owner_user_id,
-                    ),
-                )
-
             self.log_event(
-                detection, risk, policy, executed, incident.incident_id, created
+                detection, risk, policy, fw.status.value if fw is not None else FIREWALL_ALERT_ONLY,
+                incident.incident_id, created,
             )
 
             self.record_packet_processed()
@@ -1796,10 +2148,10 @@ class AIIDPSApplication:
         return alert_dispatcher.submit((incident_id, severity), send, on_delivered)
 
     @staticmethod
-    def log_event(detection, risk, policy, executed, incident_id, incident_created):
+    def log_event(detection, risk, policy, firewall_status, incident_id, incident_created):
         ai = getattr(detection, "ai_score", None)
         logger.info(
-            "%s -> %s | Incident=%s (new=%s) | AI=%s | Risk=%.3f (%s) | Policy=%s (duration=%.1fs) | Executed=%s",
+            "%s -> %s | Incident=%s (new=%s) | AI=%s | Risk=%.3f (%s) | Policy=%s (duration=%.1fs) | Firewall=%s",
             getattr(detection, "src_ip", "unknown"),
             getattr(detection, "attack_type", "unknown"),
             incident_id,
@@ -1809,12 +2161,82 @@ class AIIDPSApplication:
             getattr(risk, "risk_level", "unknown"),
             getattr(policy, "action", "unknown"),
             getattr(policy, "duration_seconds", 0),
-            executed,
+            firewall_status,
         )
 
 
 
 ids_app = AIIDPSApplication()
+
+
+def on_firewall_change(record: dict) -> None:
+    """Firewall worker callback: async status changes (BLOCKED, FAILED,
+    EXPIRED, UNBLOCKED) are written to the linked incident and announced."""
+    try:
+        incident_id = record.get("incident_id")
+        incident = None
+        if incident_id:
+            incident_manager.update_outcome(
+                incident_id,
+                firewall_status=record["status"],
+                firewall_detail=record.get("detail") or "",
+                blocked_until=record.get("expires_at") if record.get("active") else None,
+            )
+            incident = incident_manager.get(incident_id)
+            if incident:
+                record_dashboard_incident(incident)
+        AIIDPSApplication.publish_event(
+            "firewall.action",
+            incident_id=incident_id,
+            source_ip=record.get("ip"),
+            destination_ip=record.get("protected_ip"),
+            protected_ip=record.get("protected_ip"),
+            status=record["status"],
+            executed=record["status"] == FirewallStatus.BLOCKED.value,
+            detail=record.get("detail"),
+            mode=record.get("mode"),
+            expires_at=record.get("expires_at"),
+        )
+        if (
+            incident
+            and record["status"] == FirewallStatus.BLOCKED.value
+            and incident_manager.claim_block_alert(incident_id)
+        ):
+            ids_app.dispatch_alert(
+                incident_id,
+                "BLOCK",
+                dict(
+                    protected_ip=incident.get("protected_ip"),
+                    severity=incident.get("severity") or "HIGH",
+                    incident=incident,
+                    policy_action=incident.get("policy_action") or "BLOCK",
+                    firewall_status=record["status"],
+                ),
+                dict(
+                    incident_id=incident_id,
+                    source_ip=record.get("ip"),
+                    destination_ip=incident.get("destination_ip"),
+                    severity=incident.get("severity"),
+                    classification=incident.get("classification"),
+                ),
+            )
+    except Exception:
+        logger.exception("Firewall status update failed")
+
+
+firewall_manager.set_protected_ip_provider(ids_app.endpoint_registry.active_protected_ips)
+firewall_manager.add_listener(on_firewall_change)
+
+
+def start_background_services():
+    """Incident lifecycle timer + firewall worker (reconciles persisted blocks)."""
+    incident_manager.start_lifecycle()
+    firewall_manager.start()
+
+
+def stop_background_services():
+    firewall_manager.shutdown()
+    incident_manager.stop_lifecycle()
 
 try:
     recovered_sessions = capture_session.recover_incomplete_sessions()
@@ -1877,6 +2299,7 @@ def main():
 
     warm_up_models_async()
     if should_start_ids:
+        start_background_services()
         ids_app.start()
 
     try:
@@ -1885,6 +2308,8 @@ def main():
         pass
     finally:
         ids_app.stop()
+        if should_start_ids:
+            stop_background_services()
 
 
 if __name__ == "__main__":

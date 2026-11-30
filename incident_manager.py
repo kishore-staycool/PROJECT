@@ -43,6 +43,9 @@ MAX_INCIDENTS = 1000
 DEFAULT_DB_PATH = "data/incidents.db"
 LIFECYCLE_INTERVAL_SECONDS = 30.0
 FLUSH_INTERVAL_SECONDS = 2.0
+# An alert e-mail that was attempted but not delivered may be retried after this.
+ALERT_RETRY_SECONDS = 300.0
+_MAX_ALERT_ATTEMPTS = 5000
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -207,6 +210,8 @@ class IncidentManager:
         self._incidents: dict[str, Incident] = {}
         self._open_index: dict[tuple[str, str, str, str, str], str] = {}
         self._dirty: set[str] = set()
+        # incident_id -> (severity rank, time) of the last alert e-mail attempt
+        self._alert_attempts: dict[str, tuple[int, float]] = {}
         self._timer: threading.Thread | None = None
         self._timer_stop = threading.Event()
         if self.db_path is not None:
@@ -497,6 +502,28 @@ class IncidentManager:
                 incident.alert_sent_severity or "UNKNOWN"
             )
 
+    def claim_alert(self, incident_id: str, now: float | None = None) -> bool:
+        """Atomically reserve the alert e-mail for the incident's current severity.
+
+        At most one attempt per incident per severity. If that attempt was not
+        delivered (mark_alert_sent never ran), one retry is allowed after
+        ALERT_RETRY_SECONDS -- never one attempt per packet.
+        """
+        now = self._clock() if now is None else float(now)
+        with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None or not self.should_send_alert(incident_id):
+                return False
+            rank = self._severity_rank(incident.severity)
+            previous = self._alert_attempts.get(incident_id)
+            if previous is not None and previous[0] >= rank and now - previous[1] < ALERT_RETRY_SECONDS:
+                return False
+            self._alert_attempts[incident_id] = (rank, now)
+            if len(self._alert_attempts) > _MAX_ALERT_ATTEMPTS:
+                for key in list(self._alert_attempts)[: _MAX_ALERT_ATTEMPTS // 5]:
+                    self._alert_attempts.pop(key, None)
+            return True
+
     def claim_block_alert(self, incident_id: str) -> bool:
         """True exactly once per incident: the e-mail sent when a block happens."""
         with self._lock:
@@ -612,14 +639,19 @@ class IncidentManager:
             logger.info("Resolved %d idle incident(s)", len(stale))
         return [i.incident_id for i in stale]
 
-    def archive_resolved(self, older_than_days: float = 7.0, now: float | None = None) -> int:
-        """Delete RESOLVED incidents whose last activity is older than N days."""
+    def archive_resolved(self, older_than_days: float = 7.0, now: float | None = None,
+                         predicate: Callable[[dict[str, Any]], bool] | None = None) -> int:
+        """Delete RESOLVED incidents whose last activity is older than N days.
+
+        ``predicate(incident_dict)`` limits the deletion (e.g. to one tenant).
+        """
         now = self._clock() if now is None else float(now)
         cutoff = now - float(older_than_days) * 86400.0
         with self._lock:
             doomed = [
                 i.incident_id for i in self._incidents.values()
                 if i.status == STATUS_RESOLVED and i.last_activity() < cutoff
+                and (predicate is None or predicate(i.to_dict()))
             ]
             for incident_id in doomed:
                 self._incidents.pop(incident_id, None)

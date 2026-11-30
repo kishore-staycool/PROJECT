@@ -5,6 +5,7 @@
   the real data/ folder.
 * Forces test values for every IDPS_* path / SMTP variable (these win over
   .env because python-dotenv never overrides variables that already exist).
+* Pins IDPS_FIREWALL_MODE=dry_run so no test can create a firewall rule.
 * Replaces smtplib.SMTP with a stub that refuses to connect: no test can send
   real e-mail.
 * Keeps pytest's tmp_path inside the repository (tests/.tmp/pytest).
@@ -46,6 +47,10 @@ def pytest_configure(config):
         "IDPS_SMTP_PORT": "587",
         "IDPS_SMTP_FROM": "chipi@test.invalid",
         "IDPS_SMTP_PASSWORD": "test-not-a-secret",
+        # Never enforce in tests, whatever .env says; isolated block database.
+        "IDPS_FIREWALL_MODE": "dry_run",
+        "IDPS_FIREWALL_DB": str(WORK / "data" / "firewall.db"),
+        "IDPS_FIREWALL_CLEANUP_ON_EXIT": "false",
     })
     smtplib.SMTP = _RefusingSMTP
     smtplib.SMTP_SSL = _RefusingSMTP

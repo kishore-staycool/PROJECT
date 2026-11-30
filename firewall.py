@@ -106,6 +106,8 @@ class BlockRecord:
     updated_at: float = 0.0
     duration_seconds: float = 0.0
     pending_unblock: bool = False
+    protected_ip: str | None = None
+    created_by: str | None = None
 
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
@@ -126,6 +128,8 @@ class BlockRecord:
             "active": active,
             "remaining_seconds": max(0.0, self.expires_at - now) if active else 0.0,
             "rule_name": rule_name(self.ip),
+            "protected_ip": self.protected_ip,
+            "created_by": self.created_by,
         }
 
 
@@ -496,15 +500,18 @@ class FirewallManager:
     # Public API
     # ------------------------------------------------------------------
     def block_ip(self, ip: str, duration_seconds: float, reason: str = "",
-                 incident_id: str | None = None, attack_type: str | None = None) -> BlockResult:
+                 incident_id: str | None = None, attack_type: str | None = None, *,
+                 protected_ip: str | None = None, created_by: str | None = None) -> BlockResult:
         """Block ``ip`` inbound for ``duration_seconds``. Never raises, never waits on netsh."""
         try:
-            return self._block_ip(ip, duration_seconds, reason, incident_id, attack_type)
+            return self._block_ip(ip, duration_seconds, reason, incident_id, attack_type,
+                                  protected_ip, created_by)
         except Exception as exc:  # firewall errors must never break packet processing
             logger.exception("block_ip failed for %s", ip)
             return BlockResult(FirewallStatus.FAILED, str(ip), detail=f"internal error: {exc}", mode=self.mode)
 
-    def _block_ip(self, ip, duration_seconds, reason, incident_id, attack_type) -> BlockResult:
+    def _block_ip(self, ip, duration_seconds, reason, incident_id, attack_type,
+                  protected_ip=None, created_by=None) -> BlockResult:
         try:
             ip = str(ipaddress.ip_address(str(ip).strip()))
         except ValueError:
@@ -544,13 +551,14 @@ class FirewallManager:
                                                   detail=f"rule cap {self.max_rules} reached", mode=self.mode), now)
             if self.mode == MODE_ENFORCE and not self.elevated:
                 record = self._new_record(ip, reason, incident_id, attack_type, now, expires, duration,
-                                          FirewallStatus.FAILED, NOT_ADMIN_REASON)
+                                          FirewallStatus.FAILED, NOT_ADMIN_REASON, protected_ip, created_by)
                 self._finish(record)
                 self.last_error = NOT_ADMIN_REASON
                 return self._remember(self._result(record, new=True), now)
             status = FirewallStatus.DRY_RUN if self.mode == MODE_DRY_RUN else FirewallStatus.PENDING
             detail = "dry run: would block inbound traffic" if status is FirewallStatus.DRY_RUN else "queued"
-            record = self._new_record(ip, reason, incident_id, attack_type, now, expires, duration, status, detail)
+            record = self._new_record(ip, reason, incident_id, attack_type, now, expires, duration, status, detail,
+                                      protected_ip, created_by)
             if status is FirewallStatus.PENDING:
                 try:
                     self._queue.put_nowait(("block", ip))
@@ -624,11 +632,13 @@ class FirewallManager:
     # ------------------------------------------------------------------
     # Records
     # ------------------------------------------------------------------
-    def _new_record(self, ip, reason, incident_id, attack_type, now, expires, duration, status, detail):
+    def _new_record(self, ip, reason, incident_id, attack_type, now, expires, duration, status, detail,
+                    protected_ip=None, created_by=None):
         record = BlockRecord(
             block_id=f"FW-{uuid.uuid4().hex[:12].upper()}", ip=ip, reason=str(reason or "")[:300],
             incident_id=incident_id, attack_type=attack_type, created_at=now, expires_at=expires,
             status=status, mode=self.mode, detail=detail, updated_at=now, duration_seconds=duration,
+            protected_ip=protected_ip, created_by=str(created_by) if created_by is not None else None,
         )
         self._dirty[record.block_id] = record
         return record
@@ -822,8 +832,13 @@ class FirewallManager:
                         block_id TEXT PRIMARY KEY, ip TEXT NOT NULL, reason TEXT,
                         incident_id TEXT, attack_type TEXT, created_at REAL NOT NULL,
                         expires_at REAL NOT NULL, status TEXT NOT NULL, mode TEXT NOT NULL,
-                        detail TEXT, updated_at REAL, duration_seconds REAL)"""
+                        detail TEXT, updated_at REAL, duration_seconds REAL,
+                        protected_ip TEXT, created_by TEXT)"""
                 )
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(firewall_blocks)")}
+                for column in ("protected_ip", "created_by"):
+                    if column not in columns:
+                        conn.execute(f"ALTER TABLE firewall_blocks ADD COLUMN {column} TEXT")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_fw_status ON firewall_blocks(status)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_fw_updated ON firewall_blocks(updated_at)")
                 cutoff = self._clock() - RETENTION_DAYS * 86400
@@ -841,7 +856,7 @@ class FirewallManager:
                 return
             rows = [
                 (r.block_id, r.ip, r.reason, r.incident_id, r.attack_type, r.created_at, r.expires_at,
-                 r.status.value, r.mode, r.detail, r.updated_at, r.duration_seconds)
+                 r.status.value, r.mode, r.detail, r.updated_at, r.duration_seconds, r.protected_ip, r.created_by)
                 for r in self._dirty.values()
             ]
             self._dirty = {}
@@ -851,8 +866,8 @@ class FirewallManager:
             with self._connect() as conn:
                 conn.executemany(
                     "INSERT OR REPLACE INTO firewall_blocks (block_id, ip, reason, incident_id, attack_type, "
-                    "created_at, expires_at, status, mode, detail, updated_at, duration_seconds) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "created_at, expires_at, status, mode, detail, updated_at, duration_seconds, "
+                    "protected_ip, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     rows,
                 )
         except sqlite3.Error:
@@ -885,6 +900,7 @@ class FirewallManager:
                     created_at=data["created_at"], expires_at=data["expires_at"], status=status,
                     mode=data["mode"], detail=data["detail"], updated_at=data["updated_at"] or data["created_at"],
                     duration_seconds=data["duration_seconds"] or 0.0,
+                    protected_ip=data.get("protected_ip"), created_by=data.get("created_by"),
                 )
                 if status in _ACTIVE_STATES and record.ip not in self._active:
                     if status is FirewallStatus.PENDING:
@@ -914,8 +930,8 @@ firewall_manager = FirewallManager()
 # Module-level API
 # ---------------------------------------------------------------------------
 def block_ip(ip: str, duration_seconds: float, reason: str = "", incident_id: str | None = None,
-             attack_type: str | None = None) -> BlockResult:
-    return firewall_manager.block_ip(ip, duration_seconds, reason, incident_id, attack_type)
+             attack_type: str | None = None, **kwargs) -> BlockResult:
+    return firewall_manager.block_ip(ip, duration_seconds, reason, incident_id, attack_type, **kwargs)
 
 
 def unblock_ip(ip: str) -> BlockResult:
