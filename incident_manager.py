@@ -1,7 +1,22 @@
-"""Incident grouping and alert deduplication for the IDS/IPS.
+"""Incident grouping, lifecycle and alert deduplication for the IDS/IPS.
 
 This module groups repeated detections into incidents without making security
 or firewall decisions. A detector/policy result remains authoritative.
+
+Lifecycle
+---------
+* An incident is ACTIVE while detections keep arriving for its fingerprint.
+* It becomes RESOLVED automatically once it has seen no new detection for
+  ``idle_seconds`` (``IDPS_INCIDENT_IDLE_SECONDS``, default 900). This runs on
+  a background timer (``start_lifecycle``), never on the packet path.
+* One incident lives at most ``max_lifetime_seconds``
+  (``IDPS_INCIDENT_MAX_SECONDS``, default 3600). Activity after that resolves
+  it and opens a NEW incident linked through ``previous_incident_id``.
+* Activity on a fingerprint whose incident is RESOLVED opens a new incident.
+* On start-up, persisted ACTIVE incidents whose last activity is older than
+  the idle window are migrated to RESOLVED.
+* Pruning at ``max_incidents`` removes the oldest RESOLVED incidents first and
+  never removes ACTIVE ones.
 """
 
 from __future__ import annotations
@@ -9,20 +24,39 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 logger = logging.getLogger(__name__)
 _ATTACK_FAMILY = {"DoS": "FLOOD", "DDoS": "FLOOD"}
 
-DEFAULT_DEDUP_WINDOW_SECONDS = 60.0
+STATUS_ACTIVE = "ACTIVE"
+STATUS_RESOLVED = "RESOLVED"
+
 MAX_INCIDENTS = 1000
 DEFAULT_DB_PATH = "data/incidents.db"
+LIFECYCLE_INTERVAL_SECONDS = 30.0
+FLUSH_INTERVAL_SECONDS = 2.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+DEFAULT_IDLE_SECONDS = _env_seconds("IDPS_INCIDENT_IDLE_SECONDS", 900.0)
+DEFAULT_MAX_LIFETIME_SECONDS = _env_seconds("IDPS_INCIDENT_MAX_SECONDS", 3600.0)
+# Kept for callers that imported the old name; it is now the idle window.
+DEFAULT_DEDUP_WINDOW_SECONDS = DEFAULT_IDLE_SECONDS
 
 
 @dataclass
@@ -37,7 +71,7 @@ class Incident:
     ai_confidence: float | None = None
     packet_count: int = 0
     flow_count: int = 0
-    status: str = "ACTIVE"
+    status: str = STATUS_ACTIVE
     policy_action: str | None = None
     firewall_status: str | None = None
     detection_methods: set[str] = field(default_factory=set)
@@ -48,64 +82,140 @@ class Incident:
     alert_sent_severity: str | None = None
     anomaly_score: float | None = None
     detection_method: str = "none"
-    # Added: the registered protected-asset IP this incident concerns, if
-    # any. This is set by the caller (AIIDPSApplication.process_packet)
-    # from ProtectedEndpointRegistry.match_packet() -- NOT re-derived here
-    # from destination_ip, because match_packet() already resolved which
-    # side (source or destination) is the actual protected asset, and
-    # that resolution must not be duplicated/guessed a second time.
-    # Without this field, the incident had no way to record which
-    # protected asset it belonged to, so downstream consumers (e.g. the
-    # email notifier) could only ever guess using destination_ip, which
-    # is wrong for outbound-attack cases and is why incidents were
-    # previously logged as "no protected endpoint; email skipped" even
-    # when protected-endpoint matching had already succeeded upstream.
+    # The registered protected-asset IP this incident concerns, resolved by the
+    # caller from ProtectedEndpointRegistry.match_packet()/match_endpoint().
     protected_ip: str | None = None
+    # --- lifecycle / response fields (task 2) ---
+    classification: str | None = None
+    previous_incident_id: str | None = None
+    resolved_at: float | None = None
+    resolution: str | None = None
+    reopened_at: float | None = None
+    blocked_until: float | None = None
+    firewall_detail: str | None = None
+    policy_reason: str | None = None
+    escalated: bool = False
+    block_alert_sent: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = dict(self.__dict__)
         data["detection_methods"] = sorted(self.detection_methods)
         return data
 
+    def copy(self) -> "Incident":
+        return Incident(**{**self.__dict__, "detection_methods": set(self.detection_methods)})
+
+    def last_activity(self) -> float:
+        """Latest of last detection and manual reopen (drives idle resolution)."""
+        return max(self.last_seen, self.reopened_at or 0.0)
+
+
+_COLUMNS = (
+    "incident_id", "source_ip", "attack_type", "first_seen", "last_seen", "severity",
+    "risk_score", "ai_confidence", "packet_count", "flow_count", "status", "policy_action",
+    "firewall_status", "detection_methods_json", "destination_ip", "protocol",
+    "destination_port", "alert_sent", "alert_sent_severity", "anomaly_score", "detection_method",
+    "protected_ip", "classification", "previous_incident_id", "resolved_at", "resolution",
+    "reopened_at", "blocked_until", "firewall_detail", "policy_reason", "escalated",
+    "block_alert_sent",
+)
+# Columns added after the first schema; ALTER TABLE adds any that are missing.
+_ADDED_COLUMNS = {
+    "anomaly_score": "REAL", "detection_method": "TEXT", "protected_ip": "TEXT",
+    "classification": "TEXT", "previous_incident_id": "TEXT", "resolved_at": "REAL",
+    "resolution": "TEXT", "reopened_at": "REAL", "blocked_until": "REAL",
+    "firewall_detail": "TEXT", "policy_reason": "TEXT", "escalated": "INTEGER",
+    "block_alert_sent": "INTEGER",
+}
+_UPSERT_SQL = (
+    f"INSERT INTO incidents ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))}) "
+    "ON CONFLICT(incident_id) DO UPDATE SET "
+    + ", ".join(f"{c}=excluded.{c}" for c in _COLUMNS if c != "incident_id")
+)
+
+
+def _row_values(incident: Incident) -> tuple:
+    return (
+        incident.incident_id, incident.source_ip, incident.attack_type, incident.first_seen,
+        incident.last_seen, incident.severity, incident.risk_score, incident.ai_confidence,
+        incident.packet_count, incident.flow_count, incident.status, incident.policy_action,
+        incident.firewall_status, json.dumps(sorted(incident.detection_methods)),
+        incident.destination_ip, str(incident.protocol) if incident.protocol is not None else None,
+        incident.destination_port, int(incident.alert_sent), incident.alert_sent_severity,
+        incident.anomaly_score, incident.detection_method, incident.protected_ip,
+        incident.classification, incident.previous_incident_id, incident.resolved_at,
+        incident.resolution, incident.reopened_at, incident.blocked_until,
+        incident.firewall_detail, incident.policy_reason, int(bool(incident.escalated)),
+        int(bool(incident.block_alert_sent)),
+    )
+
+
+def _incident_from_row(data: dict[str, Any]) -> Incident:
+    return Incident(
+        incident_id=data["incident_id"], source_ip=data["source_ip"], attack_type=data["attack_type"],
+        first_seen=data["first_seen"], last_seen=data["last_seen"], severity=data["severity"],
+        risk_score=data["risk_score"], ai_confidence=data["ai_confidence"],
+        packet_count=data["packet_count"], flow_count=data["flow_count"], status=data["status"],
+        policy_action=data["policy_action"], firewall_status=data["firewall_status"],
+        detection_methods=set(json.loads(data["detection_methods_json"] or "[]")),
+        destination_ip=data["destination_ip"], protocol=data["protocol"],
+        destination_port=data["destination_port"], alert_sent=bool(data["alert_sent"]),
+        alert_sent_severity=data["alert_sent_severity"], anomaly_score=data.get("anomaly_score"),
+        detection_method=data.get("detection_method") or "none", protected_ip=data.get("protected_ip"),
+        classification=data.get("classification"), previous_incident_id=data.get("previous_incident_id"),
+        resolved_at=data.get("resolved_at"), resolution=data.get("resolution"),
+        reopened_at=data.get("reopened_at"), blocked_until=data.get("blocked_until"),
+        firewall_detail=data.get("firewall_detail"), policy_reason=data.get("policy_reason"),
+        escalated=bool(data.get("escalated")), block_alert_sent=bool(data.get("block_alert_sent")),
+    )
+
 
 class IncidentManager:
-    """Thread-safe incident correlator.
+    """Thread-safe incident correlator with an ACTIVE -> RESOLVED lifecycle.
 
     Repeated detections are correlated by a deterministic fingerprint made
     from stable network/detection identity fields. Volatile values such as
     timestamps, packet counts, and AI confidence are deliberately excluded.
 
-    Persistence (db_path): decision made in this audit -- incidents used to
-    be purely in-memory, so a process restart silently lost every active
-    incident's dedup/escalation state even though the underlying SOC event
-    log (soc_store.py) survived restart just fine, an inconsistency flagged
-    but left open in an earlier pass. Resolved by adding optional SQLite
-    persistence, following the exact same pattern (and the same
-    always-close-the-connection fix) already used by auth_service.py and
-    soc_store.py.
-
-    db_path defaults to None (pure in-memory, zero behavior change) so
-    every existing caller -- including every test that constructs a bare
-    IncidentManager() for isolation -- is completely unaffected. Only the
-    module-level `incident_manager` singleton below opts into persistence,
-    matching how auth_store/soc_event_store/asset_inventory are already
-    persistent by default.
+    Persistence (db_path) is optional; ``None`` keeps everything in memory.
+    New incidents and status changes are written immediately; per-packet
+    counter updates are written behind (``flush()``, run by the lifecycle
+    timer every ``FLUSH_INTERVAL_SECONDS``), so a sustained attack no longer
+    costs one SQLite transaction per packet.
     """
 
-    def __init__(self, dedup_window_seconds: float = DEFAULT_DEDUP_WINDOW_SECONDS,
-                 max_incidents: int = MAX_INCIDENTS, db_path: str | None = None):
-        if dedup_window_seconds <= 0:
-            raise ValueError("dedup_window_seconds must be positive")
+    def __init__(self, dedup_window_seconds: float | None = None,
+                 max_incidents: int = MAX_INCIDENTS, db_path: str | None = None, *,
+                 idle_seconds: float | None = None, max_lifetime_seconds: float | None = None,
+                 clock: Callable[[], float] = time.time):
+        if idle_seconds is None:
+            idle_seconds = dedup_window_seconds if dedup_window_seconds is not None else DEFAULT_IDLE_SECONDS
+        if max_lifetime_seconds is None:
+            max_lifetime_seconds = DEFAULT_MAX_LIFETIME_SECONDS
+        if idle_seconds <= 0:
+            raise ValueError("idle_seconds must be positive")
+        if max_lifetime_seconds <= 0:
+            raise ValueError("max_lifetime_seconds must be positive")
         if max_incidents <= 0:
             raise ValueError("max_incidents must be positive")
-        self.dedup_window_seconds = float(dedup_window_seconds)
+        self.idle_seconds = float(idle_seconds)
+        self.max_lifetime_seconds = float(max_lifetime_seconds)
         self.max_incidents = int(max_incidents)
         self.db_path = db_path
+        self._clock = clock
         self._lock = threading.RLock()
         self._incidents: dict[str, Incident] = {}
         self._open_index: dict[tuple[str, str, str, str, str], str] = {}
+        self._dirty: set[str] = set()
+        self._timer: threading.Thread | None = None
+        self._timer_stop = threading.Event()
         if self.db_path is not None:
             self._init_persistence()
+
+    @property
+    def dedup_window_seconds(self) -> float:
+        """Backward-compatible alias: the old dedup window is now the idle window."""
+        return self.idle_seconds
 
     # ------------------------------------------------------------------
     # Persistence (only active when db_path was provided)
@@ -145,125 +255,108 @@ class IncidentManager:
                         protocol TEXT,
                         destination_port INTEGER,
                         alert_sent INTEGER NOT NULL,
-                        alert_sent_severity TEXT,
-                        anomaly_score REAL,
-                        detection_method TEXT,
-                        protected_ip TEXT
+                        alert_sent_severity TEXT
                     )
                     """
                 )
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status)")
-                # Backward compatibility: an existing incidents.db created
-                # before these columns existed won't have them yet --
-                # CREATE TABLE IF NOT EXISTS is a no-op against an
-                # existing table, so add them explicitly if missing rather
-                # than failing every subsequent read/write against an
-                # older database file.
                 existing_columns = {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}
-                if "anomaly_score" not in existing_columns:
-                    conn.execute("ALTER TABLE incidents ADD COLUMN anomaly_score REAL")
-                if "detection_method" not in existing_columns:
-                    conn.execute("ALTER TABLE incidents ADD COLUMN detection_method TEXT")
-                if "protected_ip" not in existing_columns:
-                    conn.execute("ALTER TABLE incidents ADD COLUMN protected_ip TEXT")
+                for column, sql_type in _ADDED_COLUMNS.items():
+                    if column not in existing_columns:
+                        conn.execute(f"ALTER TABLE incidents ADD COLUMN {column} {sql_type}")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_incidents_last_seen ON incidents(last_seen)")
             self._load_from_disk()
         except (sqlite3.Error, OSError):
-            # Persistence must never prevent the live detection pipeline
-            # from working: log and continue in pure in-memory mode rather
-            # than raising out of __init__. Catches both sqlite3 errors
-            # (e.g. corrupt/locked DB) and OSError (e.g. mkdir failing
-            # because a path component isn't actually a directory, or
-            # permission denied) -- an earlier version of this only caught
-            # sqlite3.Error, so a bad path would crash __init__ instead of
-            # gracefully falling back, caught by this file's own
-            # test_persistence_failure_does_not_crash_ingestion.
+            # Persistence must never prevent the live detection pipeline from
+            # working: log and continue in pure in-memory mode.
             logger.exception("Incident persistence unavailable at %s; continuing in-memory only", self.db_path)
             self.db_path = None
 
     def _load_from_disk(self) -> None:
+        """Load the newest incidents and migrate stale ACTIVE ones to RESOLVED."""
+        now = self._clock()
         with self._connect() as conn:
+            # ACTIVE incidents first so none is left out by the cap.
             rows = conn.execute(
-                "SELECT * FROM incidents ORDER BY last_seen DESC LIMIT ?", (self.max_incidents,)
+                "SELECT * FROM incidents ORDER BY (status = ?) DESC, last_seen DESC LIMIT ?",
+                (STATUS_ACTIVE, self.max_incidents),
             ).fetchall()
+        migrated: list[Incident] = []
         restored_active = 0
-        for row in rows:
-            data = dict(row)
-            methods = data.pop("detection_methods_json")
-            incident = Incident(
-                incident_id=data["incident_id"], source_ip=data["source_ip"], attack_type=data["attack_type"],
-                first_seen=data["first_seen"], last_seen=data["last_seen"], severity=data["severity"],
-                risk_score=data["risk_score"], ai_confidence=data["ai_confidence"],
-                packet_count=data["packet_count"], flow_count=data["flow_count"], status=data["status"],
-                policy_action=data["policy_action"], firewall_status=data["firewall_status"],
-                detection_methods=set(json.loads(methods)), destination_ip=data["destination_ip"],
-                protocol=data["protocol"], destination_port=data["destination_port"],
-                alert_sent=bool(data["alert_sent"]), alert_sent_severity=data["alert_sent_severity"],
-                anomaly_score=data.get("anomaly_score"), detection_method=data.get("detection_method") or "none",
-                protected_ip=data.get("protected_ip"),
-            )
+        # Newest first: the newest ACTIVE incident of a fingerprint owns the
+        # open index. Older ACTIVE duplicates (left behind by the previous
+        # 60 s dedup window) are superseded and resolved. (Before, rows were
+        # iterated newest-first and each overwrote the index, so the OLDEST
+        # duplicate ended up receiving new detections.)
+        for row in sorted(rows, key=lambda r: r["last_seen"], reverse=True):
+            incident = _incident_from_row(dict(row))
             self._incidents[incident.incident_id] = incident
-            if incident.status == "ACTIVE":
-                key = self._fingerprint(
-                    incident.source_ip, incident.attack_type, incident.destination_ip,
-                    incident.protocol, incident.destination_port,
-                )
+            if incident.status != STATUS_ACTIVE:
+                continue
+            key = self._key_of(incident)
+            if now - incident.last_activity() > self.idle_seconds:
+                self._mark_resolved(incident, now, "startup_migration")
+                migrated.append(incident)
+            elif key in self._open_index:
+                self._mark_resolved(incident, now, "superseded")
+                migrated.append(incident)
+            else:
                 self._open_index[key] = incident.incident_id
                 restored_active += 1
+        if migrated:
+            self._write_many(migrated)
         if rows:
             logger.info(
-                "Restored %d incidents from %s (%d active)", len(rows), self.db_path, restored_active
+                "Restored %d incidents from %s (%d active, %d migrated to RESOLVED)",
+                len(rows), self.db_path, restored_active, len(migrated),
             )
 
+    def _write_many(self, incidents: list[Incident]) -> None:
+        if self.db_path is None or not incidents:
+            return
+        try:
+            with self._connect() as conn:
+                conn.executemany(_UPSERT_SQL, [_row_values(i) for i in incidents])
+        except sqlite3.Error:
+            # A write failure must not break live incident correlation; the
+            # records stay dirty in memory and the next flush retries them.
+            logger.exception("Failed to persist %d incident(s)", len(incidents))
+            with self._lock:
+                self._dirty.update(i.incident_id for i in incidents)
+
     def _persist(self, incident: Incident) -> None:
+        """Write one incident now (new incidents and status changes)."""
         if self.db_path is None:
+            return
+        self._dirty.discard(incident.incident_id)
+        self._write_many([incident])
+
+    def _persist_later(self, incident: Incident) -> None:
+        if self.db_path is not None:
+            self._dirty.add(incident.incident_id)
+
+    def flush(self) -> int:
+        """Write every incident changed since the last flush. Returns the count."""
+        if self.db_path is None:
+            return 0
+        with self._lock:
+            ids, self._dirty = self._dirty, set()
+            snapshot = [self._incidents[i].copy() for i in ids if i in self._incidents]
+        self._write_many(snapshot)
+        return len(snapshot)
+
+    def _persist_delete(self, incident_ids: list[str]) -> None:
+        if self.db_path is None or not incident_ids:
             return
         try:
             with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO incidents (
-                        incident_id, source_ip, attack_type, first_seen, last_seen, severity,
-                        risk_score, ai_confidence, packet_count, flow_count, status, policy_action,
-                        firewall_status, detection_methods_json, destination_ip, protocol,
-                        destination_port, alert_sent, alert_sent_severity, anomaly_score, detection_method,
-                        protected_ip
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(incident_id) DO UPDATE SET
-                        last_seen=excluded.last_seen, severity=excluded.severity,
-                        risk_score=excluded.risk_score, ai_confidence=excluded.ai_confidence,
-                        packet_count=excluded.packet_count, flow_count=excluded.flow_count,
-                        status=excluded.status, policy_action=excluded.policy_action,
-                        firewall_status=excluded.firewall_status,
-                        detection_methods_json=excluded.detection_methods_json,
-                        alert_sent=excluded.alert_sent, alert_sent_severity=excluded.alert_sent_severity,
-                        anomaly_score=excluded.anomaly_score, detection_method=excluded.detection_method,
-                        protected_ip=excluded.protected_ip
-                    """,
-                    (
-                        incident.incident_id, incident.source_ip, incident.attack_type, incident.first_seen,
-                        incident.last_seen, incident.severity, incident.risk_score, incident.ai_confidence,
-                        incident.packet_count, incident.flow_count, incident.status, incident.policy_action,
-                        incident.firewall_status, json.dumps(sorted(incident.detection_methods)),
-                        incident.destination_ip, str(incident.protocol) if incident.protocol is not None else None,
-                        incident.destination_port, int(incident.alert_sent), incident.alert_sent_severity,
-                        incident.anomaly_score, incident.detection_method, incident.protected_ip,
-                    ),
-                )
+                conn.executemany("DELETE FROM incidents WHERE incident_id = ?", [(i,) for i in incident_ids])
         except sqlite3.Error:
-            # A write failure here must not break live incident correlation
-            # or detection processing -- log and keep operating in-memory;
-            # the next successful write will catch this record back up.
-            logger.exception("Failed to persist incident %s", incident.incident_id)
+            logger.exception("Failed to delete %d persisted incident(s)", len(incident_ids))
 
-    def _persist_delete(self, incident_id: str) -> None:
-        if self.db_path is None:
-            return
-        try:
-            with self._connect() as conn:
-                conn.execute("DELETE FROM incidents WHERE incident_id = ?", (incident_id,))
-        except sqlite3.Error:
-            logger.exception("Failed to delete persisted incident %s", incident_id)
-
+    # ------------------------------------------------------------------
+    # Fingerprint
+    # ------------------------------------------------------------------
     @staticmethod
     def _fingerprint(
         source_ip: str,
@@ -281,6 +374,15 @@ class IncidentManager:
             str(destination_port if destination_port is not None else ""),
         )
 
+    def _key_of(self, incident: Incident):
+        return self._fingerprint(
+            incident.source_ip, incident.attack_type, incident.destination_ip,
+            incident.protocol, incident.destination_port,
+        )
+
+    # ------------------------------------------------------------------
+    # Ingestion
+    # ------------------------------------------------------------------
     def ingest_detection(
         self,
         *,
@@ -298,21 +400,27 @@ class IncidentManager:
         anomaly_score: float | None = None,
         detection_method: str = "none",
         protected_ip: str | None = None,
+        classification: str | None = None,
     ) -> tuple[Incident, bool]:
-        now = time.time() if timestamp is None else float(timestamp)
-        key = self._fingerprint(
-            source_ip, attack_type, destination_ip, protocol, destination_port
-        )
+        now = self._clock() if timestamp is None else float(timestamp)
+        key = self._fingerprint(source_ip, attack_type, destination_ip, protocol, destination_port)
 
         with self._lock:
             incident_id = self._open_index.get(key)
             incident = self._incidents.get(incident_id) if incident_id else None
+            previous_id = None
 
-            if (
-                incident is not None
-                and incident.status == "ACTIVE"
-                and now - incident.last_seen <= self.dedup_window_seconds
-            ):
+            if incident is not None and incident.status == STATUS_ACTIVE:
+                if now - incident.last_activity() > self.idle_seconds:
+                    # The timer has not resolved it yet; do it now.
+                    self._resolve_locked(incident, now, "idle")
+                    incident = None
+                elif now - max(incident.first_seen, incident.reopened_at or 0.0) > self.max_lifetime_seconds:
+                    self._resolve_locked(incident, now, "max_lifetime")
+                    previous_id = incident.incident_id
+                    incident = None
+
+            if incident is not None and incident.status == STATUS_ACTIVE:
                 incident.last_seen = max(incident.last_seen, now)
                 incident.packet_count += 1
                 incident.severity = self._highest_severity(incident.severity, severity)
@@ -328,14 +436,13 @@ class IncidentManager:
                     incident.anomaly_score = max(incident.anomaly_score or 0.0, float(anomaly_score))
                 if detection_method and detection_method != "none":
                     incident.detection_method = detection_method
-                # An incident already open for this fingerprint may not
-                # have had a protected_ip recorded yet (e.g. the endpoint
-                # was registered after the first detection). Backfill it
-                # on any later detection that does resolve one, but never
-                # overwrite an already-known protected_ip with None.
+                if classification and incident.classification != "ATTACK":
+                    incident.classification = classification
+                # Backfill protected_ip on a later detection that resolves one,
+                # but never overwrite a known value with None.
                 if protected_ip is not None:
                     incident.protected_ip = protected_ip
-                self._persist(incident)
+                self._persist_later(incident)
                 return incident, False
 
             incident = Incident(
@@ -356,13 +463,18 @@ class IncidentManager:
                 anomaly_score=float(anomaly_score) if anomaly_score is not None else None,
                 detection_method=detection_method,
                 protected_ip=protected_ip,
+                classification=classification,
+                previous_incident_id=previous_id,
             )
             self._incidents[incident.incident_id] = incident
             self._open_index[key] = incident.incident_id
             self._persist(incident)
-            self._prune(now)
+            self._prune()
             return incident, True
 
+    # ------------------------------------------------------------------
+    # Alerts
+    # ------------------------------------------------------------------
     def mark_alert_sent(self, incident_id: str) -> bool:
         with self._lock:
             incident = self._incidents.get(incident_id)
@@ -374,6 +486,7 @@ class IncidentManager:
             return True
 
     def should_send_alert(self, incident_id: str) -> bool:
+        """At most one e-mail per incident per severity (only when it rises)."""
         with self._lock:
             incident = self._incidents.get(incident_id)
             if incident is None:
@@ -384,28 +497,139 @@ class IncidentManager:
                 incident.alert_sent_severity or "UNKNOWN"
             )
 
+    def claim_block_alert(self, incident_id: str) -> bool:
+        """True exactly once per incident: the e-mail sent when a block happens."""
+        with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.block_alert_sent:
+                return False
+            incident.block_alert_sent = True
+            self._persist(incident)
+            return True
+
+    # ------------------------------------------------------------------
+    # Outcome / manual lifecycle
+    # ------------------------------------------------------------------
     def update_outcome(self, incident_id: str, *, severity: str | None = None,
                        risk_score: float | None = None, policy_action: str | None = None,
-                       firewall_status: str | None = None, status: str | None = None) -> bool:
+                       firewall_status: str | None = None, status: str | None = None,
+                       blocked_until: float | None = None, firewall_detail: str | None = None,
+                       policy_reason: str | None = None, escalated: bool | None = None,
+                       classification: str | None = None) -> bool:
         with self._lock:
             incident = self._incidents.get(incident_id)
             if incident is None:
                 return False
+            before = (incident.status, incident.policy_action, incident.firewall_status,
+                      incident.blocked_until, incident.firewall_detail, incident.escalated)
             if severity is not None:
                 incident.severity = self._highest_severity(incident.severity, severity)
             if risk_score is not None:
                 incident.risk_score = max(incident.risk_score or 0.0, float(risk_score))
             if policy_action is not None:
                 incident.policy_action = str(policy_action)
+            if policy_reason is not None:
+                incident.policy_reason = str(policy_reason)
             if firewall_status is not None:
                 incident.firewall_status = str(firewall_status)
-            if status is not None:
-                incident.status = str(status)
-                if incident.status != "ACTIVE":
-                    self._remove_open_index_for_incident(incident_id)
-            self._persist(incident)
+            if firewall_detail is not None:
+                incident.firewall_detail = str(firewall_detail) or None
+            if blocked_until is not None:
+                incident.blocked_until = float(blocked_until)
+            if escalated:
+                incident.escalated = True
+            if classification and incident.classification != "ATTACK":
+                incident.classification = classification
+            if status is not None and str(status) != incident.status:
+                if str(status) == STATUS_RESOLVED:
+                    self._resolve_locked(incident, self._clock(), "manual")
+                else:
+                    incident.status = str(status)
+                    if incident.status != STATUS_ACTIVE:
+                        self._remove_open_index_for_incident(incident_id)
+            after = (incident.status, incident.policy_action, incident.firewall_status,
+                     incident.blocked_until, incident.firewall_detail, incident.escalated)
+            if after != before:
+                self._persist(incident)
+            else:
+                self._persist_later(incident)
             return True
 
+    def resolve(self, incident_id: str, reason: str = "manual") -> dict[str, Any] | None:
+        with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None:
+                return None
+            if incident.status == STATUS_ACTIVE:
+                self._resolve_locked(incident, self._clock(), reason)
+            return incident.to_dict()
+
+    def reopen(self, incident_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Reopen a RESOLVED incident. Returns (incident, error)."""
+        with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None:
+                return None, "not_found"
+            if incident.status == STATUS_ACTIVE:
+                return incident.to_dict(), None
+            key = self._key_of(incident)
+            other = self._open_index.get(key)
+            if other and other != incident_id and other in self._incidents:
+                return None, f"incident {other} is already active for this source and target"
+            incident.status = STATUS_ACTIVE
+            incident.reopened_at = self._clock()
+            incident.resolved_at = None
+            incident.resolution = None
+            self._open_index[key] = incident_id
+            self._persist(incident)
+            return incident.to_dict(), None
+
+    def _mark_resolved(self, incident: Incident, now: float, reason: str) -> None:
+        incident.status = STATUS_RESOLVED
+        incident.resolved_at = now
+        incident.resolution = reason
+
+    def _resolve_locked(self, incident: Incident, now: float, reason: str) -> None:
+        self._mark_resolved(incident, now, reason)
+        self._remove_open_index_for_incident(incident.incident_id)
+        self._persist(incident)
+
+    def resolve_idle(self, now: float | None = None) -> list[str]:
+        """Resolve every ACTIVE incident idle for longer than ``idle_seconds``."""
+        now = self._clock() if now is None else float(now)
+        with self._lock:
+            stale = [
+                i for i in self._incidents.values()
+                if i.status == STATUS_ACTIVE and now - i.last_activity() > self.idle_seconds
+            ]
+            for incident in stale:
+                self._mark_resolved(incident, now, "idle")
+                self._remove_open_index_for_incident(incident.incident_id)
+                self._dirty.discard(incident.incident_id)
+            snapshot = [i.copy() for i in stale]
+        self._write_many(snapshot)
+        if stale:
+            logger.info("Resolved %d idle incident(s)", len(stale))
+        return [i.incident_id for i in stale]
+
+    def archive_resolved(self, older_than_days: float = 7.0, now: float | None = None) -> int:
+        """Delete RESOLVED incidents whose last activity is older than N days."""
+        now = self._clock() if now is None else float(now)
+        cutoff = now - float(older_than_days) * 86400.0
+        with self._lock:
+            doomed = [
+                i.incident_id for i in self._incidents.values()
+                if i.status == STATUS_RESOLVED and i.last_activity() < cutoff
+            ]
+            for incident_id in doomed:
+                self._incidents.pop(incident_id, None)
+                self._dirty.discard(incident_id)
+        self._persist_delete(doomed)
+        return len(doomed)
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
     def get(self, incident_id: str) -> dict[str, Any] | None:
         with self._lock:
             incident = self._incidents.get(incident_id)
@@ -413,8 +637,62 @@ class IncidentManager:
 
     def list_active(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [i.to_dict() for i in self._incidents.values() if i.status == "ACTIVE"]
+            return [i.to_dict() for i in self._incidents.values() if i.status == STATUS_ACTIVE]
 
+    def list_incidents(self, status: str = "active", since: float | None = None,
+                       limit: int | None = None) -> list[dict[str, Any]]:
+        """Incidents, most recent activity first. status: active | resolved | all."""
+        wanted = str(status or "active").lower()
+        if wanted not in ("active", "resolved", "all"):
+            raise ValueError("status must be active, resolved or all")
+        with self._lock:
+            items = [
+                i for i in self._incidents.values()
+                if (wanted == "all" or i.status.lower() == wanted)
+                and (since is None or i.last_activity() >= since)
+            ]
+            items.sort(key=lambda i: i.last_activity(), reverse=True)
+            if limit is not None:
+                items = items[: max(0, int(limit))]
+            return [i.to_dict() for i in items]
+
+    # ------------------------------------------------------------------
+    # Background lifecycle timer
+    # ------------------------------------------------------------------
+    def start_lifecycle(self, interval: float = LIFECYCLE_INTERVAL_SECONDS,
+                        flush_interval: float = FLUSH_INTERVAL_SECONDS) -> threading.Thread:
+        """Start the daemon that resolves idle incidents and flushes writes."""
+        with self._lock:
+            if self._timer is not None and self._timer.is_alive():
+                return self._timer
+            self._timer_stop.clear()
+
+            def run():
+                next_resolve = 0.0
+                while not self._timer_stop.wait(flush_interval):
+                    try:
+                        self.flush()
+                        if time.monotonic() >= next_resolve:
+                            next_resolve = time.monotonic() + interval
+                            self.resolve_idle()
+                    except Exception:
+                        logger.exception("Incident lifecycle tick failed")
+
+            self._timer = threading.Thread(target=run, name="incident-lifecycle", daemon=True)
+            self._timer.start()
+            return self._timer
+
+    def stop_lifecycle(self, timeout: float = 5.0) -> None:
+        self._timer_stop.set()
+        timer = self._timer
+        if timer is not None:
+            timer.join(timeout)
+        self._timer = None
+        self.flush()
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
     @staticmethod
     def _severity_rank(severity: str) -> int:
         return {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}.get(
@@ -430,14 +708,25 @@ class IncidentManager:
             if value == incident_id:
                 self._open_index.pop(key, None)
 
-    def _prune(self, now: float) -> None:
-        if len(self._incidents) <= self.max_incidents:
+    def _prune(self) -> None:
+        """Keep at most max_incidents: drop the oldest RESOLVED, never ACTIVE."""
+        excess = len(self._incidents) - self.max_incidents
+        if excess <= 0:
             return
-        oldest = sorted(self._incidents.values(), key=lambda item: item.last_seen)
-        for incident in oldest[: len(self._incidents) - self.max_incidents]:
-            self._incidents.pop(incident.incident_id, None)
-            self._remove_open_index_for_incident(incident.incident_id)
-            self._persist_delete(incident.incident_id)
+        resolved = sorted(
+            (i for i in self._incidents.values() if i.status != STATUS_ACTIVE),
+            key=lambda i: i.last_activity(),
+        )
+        removed = [i.incident_id for i in resolved[:excess]]
+        for incident_id in removed:
+            self._incidents.pop(incident_id, None)
+            self._dirty.discard(incident_id)
+        self._persist_delete(removed)
+        if len(removed) < excess:
+            logger.warning(
+                "Incident cap %d exceeded by ACTIVE incidents (%d held); ACTIVE incidents are never pruned",
+                self.max_incidents, len(self._incidents),
+            )
 
 
 incident_manager = IncidentManager(db_path=DEFAULT_DB_PATH)
