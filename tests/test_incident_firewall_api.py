@@ -377,3 +377,14 @@ def test_manual_block_is_rate_limited(app_module, client, env, monkeypatch):
     codes = [client.post("/api/firewall/block", json={"ip": "203.0.113.50", "minutes": 5}).status_code
              for _ in range(3)]
     assert codes[:2] == [200, 200] and codes[2] == 429
+
+
+def test_scan_of_many_ports_is_one_incident(app_module, env, monkeypatch):
+    monkeypatch.setattr(app_module.ids_app, "resolve_protected_match",
+                        lambda s, d: SimpleNamespace(protected_ip="10.99.0.5", owner_user_id=None))
+    for port in (22, 80, 443, 631, 3389):
+        scan = _detection(attack_type="PortScan", is_attack=False, severity="SUSPICIOUS",
+                          classification="RECONNAISSANCE", is_reconnaissance=True, dst_port=port)
+        app_module.ids_app.handle_reconnaissance(scan, scan.to_dict(), "10.99.0.5")
+    (incident,) = env.incidents.list_active()
+    assert incident["packet_count"] == 5 and incident["destination_port"] is None

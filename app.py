@@ -1687,7 +1687,11 @@ class AIIDPSApplication:
                 attack_type=detection.attack_type or "PortScan",
                 destination_ip=detection.dst_ip,
                 protocol=getattr(detection, "protocol", None),
-                destination_port=getattr(detection, "dst_port", None),
+                # A scan probes a different port with every alert: keying the
+                # incident on the probed port opened one incident per port
+                # (hundreds of MEDIUM incidents per scan). One scanner ->
+                # target pair is one incident.
+                destination_port=None,
                 severity=dashboard_severity,
                 risk_score=scaled_risk_score,
                 ai_confidence=getattr(detection, "ai_score", None),
