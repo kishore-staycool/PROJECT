@@ -66,10 +66,41 @@ def _token_digest(token: str) -> str:
 
 
 class AuthStore:
+    # Expired / used tokens (sessions, verification codes) older than this are
+    # deleted at start-up and at most once per TOKEN_PURGE_INTERVAL_SECONDS.
+    TOKEN_RETENTION_SECONDS = 24 * 3600
+    TOKEN_PURGE_INTERVAL_SECONDS = 3600
+
     def __init__(self, db_path: str | Path = "data/idps.db"):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._last_token_purge = 0.0
         self.initialize()
+        self.purge_stale_tokens()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _transaction(db: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """BEGIN IMMEDIATE ... COMMIT on an autocommit connection (write lock up front)."""
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield db
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        db.execute("COMMIT")
+
+    def purge_stale_tokens(self, now: float | None = None) -> int:
+        """Delete tokens that expired or were used more than a day ago (growth limit)."""
+        now = time.time() if now is None else now
+        cutoff = now - self.TOKEN_RETENTION_SECONDS
+        with self._connect() as db:
+            removed = db.execute(
+                "DELETE FROM user_tokens WHERE expires_at < ? OR (used_at IS NOT NULL AND used_at < ?)",
+                (cutoff, cutoff),
+            ).rowcount
+        self._last_token_purge = now
+        return removed
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -149,6 +180,9 @@ class AuthStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_tokens_digest ON user_tokens(token_digest);
                 CREATE INDEX IF NOT EXISTS idx_endpoints_user ON endpoints(user_id);
+                CREATE INDEX IF NOT EXISTS idx_endpoints_local_ip ON endpoints(local_ip);
+                CREATE INDEX IF NOT EXISTS idx_protected_ips_ip ON protected_ips(ip_address, is_active);
+                CREATE INDEX IF NOT EXISTS idx_tokens_user_purpose ON user_tokens(user_id, purpose);
                 """
             )
 
@@ -273,6 +307,8 @@ class AuthStore:
     def authenticate(self, email: str, password: str) -> str | None:
         email = validate_email(email)
         now = time.time()
+        if now - self._last_token_purge > self.TOKEN_PURGE_INTERVAL_SECONDS:
+            self.purge_stale_tokens(now)
         with self._connect() as db:
             row = db.execute("SELECT * FROM users WHERE email=? AND status='ACTIVE'", (email,)).fetchone()
             if row is None:
@@ -318,7 +354,10 @@ class AuthStore:
         interface_type: str | None = None,
     ) -> int:
         now = time.time()
-        with self._connect() as db:
+        # One IMMEDIATE transaction: the cross-tenant conflict check and the
+        # upserts can no longer interleave with a concurrent registration of
+        # the same IP by another user, and a failure leaves no half-written rows.
+        with self._connect() as db, self._transaction(db):
             # An active protected IP must not be silently claimed by two
             # different tenants -- reject clearly if another user already
             # has this IP as an active protected endpoint. A user
@@ -523,13 +562,19 @@ class AuthStore:
 
     def _consume_token(self, token: str, purpose: str, update_sql: str) -> bool:
         now = time.time()
-        with self._connect() as db:
+        with self._connect() as db, self._transaction(db):
             row = db.execute(
                 "SELECT id,user_id FROM user_tokens WHERE token_digest=? AND purpose=? AND used_at IS NULL AND expires_at>?",
                 (_token_digest(token), purpose, now),
             ).fetchone()
             if row is None:
                 return False
+            # Claim the token first; only the caller that flips used_at wins
+            # (two concurrent redemptions used to both succeed).
+            claimed = db.execute(
+                "UPDATE user_tokens SET used_at=? WHERE id=? AND used_at IS NULL", (now, row["id"])
+            ).rowcount
+            if claimed != 1:
+                return False
             db.execute(update_sql, (row["user_id"],))
-            db.execute("UPDATE user_tokens SET used_at=? WHERE id=?", (now, row["id"]))
             return True
