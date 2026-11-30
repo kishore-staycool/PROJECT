@@ -145,3 +145,99 @@ def test_register_verify_login_dashboard_logout(server):
 
         assert console_errors == [], console_errors
         browser.close()
+
+
+def _login(page, server):
+    page.goto(server + "/")
+    page.fill("#login-email", EMAIL)
+    page.fill("#login-password", PASSWORD)
+    page.click("#login-form button[type=submit]")
+
+
+def _ensure_user_and_endpoint(page, server):
+    """Works whether or not the first test already ran in this module."""
+    resp = page.request.post(server + "/api/auth/register", data={"email": EMAIL, "password": PASSWORD})
+    if resp.status == 201:
+        token = _outbox(server)["last_token"]
+        assert page.request.post(server + "/api/auth/verify-email", data={"token": token}).status == 200
+    _login(page, server)
+    fake = page.request.get(server + "/__test__/fake-endpoint").json()
+    page.request.post(server + "/api/endpoints", data={
+        "device_name": "e2e", "local_ip": fake["ip"],
+        "interface_name": fake["interface"], "interface_type": "ethernet",
+    })
+
+
+def test_incident_lifecycle_and_firewall_page(server):
+    """login -> incidents -> drawer -> resolve -> firewall page -> manual dry-run block -> unblock."""
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 860})
+        console_errors = []
+        page.on("pageerror", lambda exc: console_errors.append(str(exc)))
+        _ensure_user_and_endpoint(page, server)
+        expect(page.locator("#app")).to_be_visible()
+        expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)
+
+        # A DoS flood through the real pipeline (dry_run firewall).
+        resp = page.request.post(server + "/__test__/scenario?name=dos")
+        assert resp.status == 200, resp.text()
+
+        # Dashboard severity card: Active now / Last 24 h, clickable counts.
+        expect(page.locator("#severity-list .sev-head")).to_contain_text("Active now")
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#severity-list button[data-day=\"0\"]')]"
+            ".some(b => Number(b.textContent) > 0)", timeout=120000)
+
+        # Incidents view: DoS row with BLOCK + DRY-RUN.
+        page.click("button.nav-btn[data-view=incidents]")
+        row = page.locator("#inc-tbody tr", has_text="DoS").first
+        expect(row).to_be_visible(timeout=60000)
+        expect(row).to_contain_text("BLOCK")
+        expect(row).to_contain_text("DRY-RUN")
+        expect(row).to_contain_text("192.168.56.101")
+
+        # Drawer: timeline + actions; resolve.
+        row.click()
+        drawer = page.locator("#inc-drawer")
+        expect(drawer).to_have_class("drawer show")
+        expect(drawer).to_contain_text("Policy decision")
+        expect(drawer).to_contain_text("DoS (ATTACK) confirmed")
+        expect(drawer).to_contain_text("Firewall result")
+        incident_id = page.locator("#drawer-title").text_content().split("·")[-1].strip()
+        page.click("#drawer-actions button[data-act=resolve]")
+        expect(page.locator("#drawer-sub")).to_contain_text("RESOLVED", timeout=15000)
+        page.keyboard.press("Escape")
+        expect(drawer).not_to_have_class("drawer show")
+        page.select_option("#inc-status", "resolved")
+        expect(page.locator(f"#inc-tbody tr[data-id='{incident_id}']")).to_contain_text("RESOLVED", timeout=15000)
+
+        # Firewall page: mode banner, the policy's dry-run block, manual block + unblock.
+        page.click("button.nav-btn[data-view=firewall]")
+        expect(page.locator("#fw-banner")).to_contain_text("DRY-RUN")
+        expect(page.locator("#fw-admin")).to_be_hidden()
+        expect(page.locator("#fw-active")).to_contain_text("192.168.56.101")
+        page.fill("#fw-ip", "203.0.113.99")
+        page.select_option("#fw-min", "15")
+        page.fill("#fw-reason", "e2e manual block")
+        page.click("#fw-submit")
+        active_row = page.locator("#fw-active tr", has_text="203.0.113.99")
+        expect(active_row).to_contain_text("DRY-RUN", timeout=15000)
+        expect(active_row).to_contain_text("e2e manual block")
+        # protected IPs are refused with a visible error toast
+        page.fill("#fw-ip", "127.0.0.1")
+        page.click("#fw-submit")
+        expect(page.locator("#toasts")).to_contain_text("Block refused", timeout=10000)
+        active_row.locator("button[data-unblock]").click()
+        expect(page.locator("#fw-active")).not_to_contain_text("203.0.113.99", timeout=15000)
+        expect(page.locator("#fw-history tr", has_text="203.0.113.99")).to_contain_text("UNBLOCKED")
+
+        # Usable at 1024 px: no horizontal page scroll.
+        page.set_viewport_size({"width": 1024, "height": 768})
+        page.click("button.nav-btn[data-view=incidents]")
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+        assert console_errors == [], console_errors
+        browser.close()
