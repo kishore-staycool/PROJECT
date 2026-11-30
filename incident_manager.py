@@ -46,6 +46,9 @@ FLUSH_INTERVAL_SECONDS = 2.0
 # An alert e-mail that was attempted but not delivered may be retried after this.
 ALERT_RETRY_SECONDS = 300.0
 _MAX_ALERT_ATTEMPTS = 5000
+# Firewall results reported by the firewall worker; a later PENDING never replaces them.
+_FINAL_FIREWALL_STATES = ("BLOCKED", "FAILED", "SKIPPED_PROTECTED", "CAP_REACHED")
+CAP_WARNING_INTERVAL_SECONDS = 60.0
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -181,10 +184,12 @@ class IncidentManager:
     timestamps, packet counts, and AI confidence are deliberately excluded.
 
     Persistence (db_path) is optional; ``None`` keeps everything in memory.
-    New incidents and status changes are written immediately; per-packet
-    counter updates are written behind (``flush()``, run by the lifecycle
-    timer every ``FLUSH_INTERVAL_SECONDS``), so a sustained attack no longer
-    costs one SQLite transaction per packet.
+    Every write is write-behind: changes only mark the incident dirty, and
+    ``flush()`` (lifecycle timer every ``FLUSH_INTERVAL_SECONDS``, and right
+    after operator actions such as resolve/reopen/archive) writes them. So the
+    packet thread never does SQLite I/O, and never while holding the lock.
+    ``flush()`` is serialised by ``_db_lock`` and snapshots under the incident
+    lock, so an older snapshot can never overwrite a newer one.
     """
 
     def __init__(self, dedup_window_seconds: float | None = None,
@@ -210,6 +215,9 @@ class IncidentManager:
         self._incidents: dict[str, Incident] = {}
         self._open_index: dict[tuple[str, str, str, str, str], str] = {}
         self._dirty: set[str] = set()
+        self._pending_deletes: set[str] = set()
+        self._db_lock = threading.Lock()
+        self._last_cap_warning = 0.0
         # incident_id -> (severity rank, time) of the last alert e-mail attempt
         self._alert_attempts: dict[str, tuple[int, float]] = {}
         self._timer: threading.Thread | None = None
@@ -238,6 +246,11 @@ class IncidentManager:
     def _init_persistence(self) -> None:
         try:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with contextlib.closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
+                    conn.execute("PRAGMA journal_mode=WAL")  # readers never block the writer
+            except sqlite3.Error:
+                logger.warning("WAL journal mode unavailable for %s", self.db_path)
             with self._connect() as conn:
                 conn.execute(
                     """
@@ -293,8 +306,13 @@ class IncidentManager:
         # 60 s dedup window) are superseded and resolved. (Before, rows were
         # iterated newest-first and each overwrote the index, so the OLDEST
         # duplicate ended up receiving new detections.)
-        for row in sorted(rows, key=lambda r: r["last_seen"], reverse=True):
-            incident = _incident_from_row(dict(row))
+        for row in sorted(rows, key=lambda r: r["last_seen"] or 0, reverse=True):
+            try:
+                incident = _incident_from_row(dict(row))
+            except (ValueError, TypeError, KeyError):
+                # One corrupt row must not stop the app from starting.
+                logger.warning("Skipping unreadable persisted incident %r", dict(row).get("incident_id"))
+                continue
             self._incidents[incident.incident_id] = incident
             if incident.status != STATUS_ACTIVE:
                 continue
@@ -330,34 +348,35 @@ class IncidentManager:
                 self._dirty.update(i.incident_id for i in incidents)
 
     def _persist(self, incident: Incident) -> None:
-        """Write one incident now (new incidents and status changes)."""
-        if self.db_path is None:
-            return
-        self._dirty.discard(incident.incident_id)
-        self._write_many([incident])
-
-    def _persist_later(self, incident: Incident) -> None:
+        """Mark an incident for the next flush (no I/O on the caller's thread)."""
         if self.db_path is not None:
             self._dirty.add(incident.incident_id)
 
+    _persist_later = _persist
+
     def flush(self) -> int:
-        """Write every incident changed since the last flush. Returns the count."""
+        """Write every changed incident and pending deletion. Returns the write count."""
         if self.db_path is None:
             return 0
-        with self._lock:
-            ids, self._dirty = self._dirty, set()
-            snapshot = [self._incidents[i].copy() for i in ids if i in self._incidents]
-        self._write_many(snapshot)
+        with self._db_lock:
+            with self._lock:
+                ids, self._dirty = self._dirty, set()
+                deletes, self._pending_deletes = self._pending_deletes, set()
+                snapshot = [self._incidents[i].copy() for i in ids if i in self._incidents]
+            self._write_many(snapshot)
+            if deletes:
+                try:
+                    with self._connect() as conn:
+                        conn.executemany("DELETE FROM incidents WHERE incident_id = ?", [(i,) for i in deletes])
+                except sqlite3.Error:
+                    logger.exception("Failed to delete %d persisted incident(s)", len(deletes))
+                    with self._lock:
+                        self._pending_deletes.update(deletes)
         return len(snapshot)
 
     def _persist_delete(self, incident_ids: list[str]) -> None:
-        if self.db_path is None or not incident_ids:
-            return
-        try:
-            with self._connect() as conn:
-                conn.executemany("DELETE FROM incidents WHERE incident_id = ?", [(i,) for i in incident_ids])
-        except sqlite3.Error:
-            logger.exception("Failed to delete %d persisted incident(s)", len(incident_ids))
+        if self.db_path is not None and incident_ids:
+            self._pending_deletes.update(incident_ids)
 
     # ------------------------------------------------------------------
     # Fingerprint
@@ -547,8 +566,6 @@ class IncidentManager:
             incident = self._incidents.get(incident_id)
             if incident is None:
                 return False
-            before = (incident.status, incident.policy_action, incident.firewall_status,
-                      incident.blocked_until, incident.firewall_detail, incident.escalated)
             if severity is not None:
                 incident.severity = self._highest_severity(incident.severity, severity)
             if risk_score is not None:
@@ -557,7 +574,11 @@ class IncidentManager:
                 incident.policy_action = str(policy_action)
             if policy_reason is not None:
                 incident.policy_reason = str(policy_reason)
-            if firewall_status is not None:
+            if firewall_status is not None and not (
+                # The packet thread's PENDING may arrive after the firewall
+                # worker already reported the final result; never go back.
+                str(firewall_status) == "PENDING" and incident.firewall_status in _FINAL_FIREWALL_STATES
+            ):
                 incident.firewall_status = str(firewall_status)
             if firewall_detail is not None:
                 incident.firewall_detail = str(firewall_detail) or None
@@ -567,6 +588,8 @@ class IncidentManager:
                 incident.escalated = True
             if classification and incident.classification != "ATTACK":
                 incident.classification = classification
+            if status is not None and str(status) not in (STATUS_ACTIVE, STATUS_RESOLVED):
+                raise ValueError(f"unknown incident status {status!r}")
             if status is not None and str(status) != incident.status:
                 if str(status) == STATUS_RESOLVED:
                     self._resolve_locked(incident, self._clock(), "manual")
@@ -574,12 +597,7 @@ class IncidentManager:
                     incident.status = str(status)
                     if incident.status != STATUS_ACTIVE:
                         self._remove_open_index_for_incident(incident_id)
-            after = (incident.status, incident.policy_action, incident.firewall_status,
-                     incident.blocked_until, incident.firewall_detail, incident.escalated)
-            if after != before:
-                self._persist(incident)
-            else:
-                self._persist_later(incident)
+            self._persist(incident)
             return True
 
     def resolve(self, incident_id: str, reason: str = "manual") -> dict[str, Any] | None:
@@ -589,7 +607,9 @@ class IncidentManager:
                 return None
             if incident.status == STATUS_ACTIVE:
                 self._resolve_locked(incident, self._clock(), reason)
-            return incident.to_dict()
+            result = incident.to_dict()
+        self.flush()  # operator action: durable now (outside the lock)
+        return result
 
     def reopen(self, incident_id: str) -> tuple[dict[str, Any] | None, str | None]:
         """Reopen a RESOLVED incident. Returns (incident, error)."""
@@ -609,7 +629,9 @@ class IncidentManager:
             incident.resolution = None
             self._open_index[key] = incident_id
             self._persist(incident)
-            return incident.to_dict(), None
+            result = incident.to_dict()
+        self.flush()
+        return result, None
 
     def _mark_resolved(self, incident: Incident, now: float, reason: str) -> None:
         incident.status = STATUS_RESOLVED
@@ -632,10 +654,9 @@ class IncidentManager:
             for incident in stale:
                 self._mark_resolved(incident, now, "idle")
                 self._remove_open_index_for_incident(incident.incident_id)
-                self._dirty.discard(incident.incident_id)
-            snapshot = [i.copy() for i in stale]
-        self._write_many(snapshot)
+                self._persist(incident)
         if stale:
+            self.flush()
             logger.info("Resolved %d idle incident(s)", len(stale))
         return [i.incident_id for i in stale]
 
@@ -656,7 +677,9 @@ class IncidentManager:
             for incident_id in doomed:
                 self._incidents.pop(incident_id, None)
                 self._dirty.discard(incident_id)
-        self._persist_delete(doomed)
+                self._alert_attempts.pop(incident_id, None)
+            self._persist_delete(doomed)
+        self.flush()
         return len(doomed)
 
     # ------------------------------------------------------------------
@@ -753,8 +776,11 @@ class IncidentManager:
         for incident_id in removed:
             self._incidents.pop(incident_id, None)
             self._dirty.discard(incident_id)
+            self._alert_attempts.pop(incident_id, None)
         self._persist_delete(removed)
-        if len(removed) < excess:
+        now = time.monotonic()
+        if len(removed) < excess and now - self._last_cap_warning >= CAP_WARNING_INTERVAL_SECONDS:
+            self._last_cap_warning = now
             logger.warning(
                 "Incident cap %d exceeded by ACTIVE incidents (%d held); ACTIVE incidents are never pruned",
                 self.max_incidents, len(self._incidents),

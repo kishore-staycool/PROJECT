@@ -69,7 +69,7 @@ from capture_session_api import create_capture_session_blueprint
 import detect
 import risk_engine
 from policy_engine import PolicyActionType, policy_engine
-from firewall import FirewallStatus, firewall_manager
+from firewall import FirewallStatus, canonical_ip, firewall_manager
 from asset_inventory import asset_inventory
 from protected_endpoint_registry import ProtectedEndpointRegistry
 from connection_tracker import connection_tracker
@@ -590,6 +590,14 @@ def _visible_incident(incident_id: str):
 @app.post("/api/incidents/<incident_id>/resolve")
 @require_auth
 def api_incident_resolve(incident_id):
+    try:
+        return _api_incident_resolve(incident_id)
+    except Exception:
+        app.logger.exception("api_incident_resolve failed")
+        return jsonify(error="request failed"), 503
+
+
+def _api_incident_resolve(incident_id):
     if _visible_incident(incident_id) is None:
         return jsonify(error="incident not found"), 404
     incident = incident_manager.resolve(incident_id)
@@ -601,6 +609,14 @@ def api_incident_resolve(incident_id):
 @app.post("/api/incidents/<incident_id>/reopen")
 @require_auth
 def api_incident_reopen(incident_id):
+    try:
+        return _api_incident_reopen(incident_id)
+    except Exception:
+        app.logger.exception("api_incident_reopen failed")
+        return jsonify(error="request failed"), 503
+
+
+def _api_incident_reopen(incident_id):
     if _visible_incident(incident_id) is None:
         return jsonify(error="incident not found"), 404
     incident, error = incident_manager.reopen(incident_id)
@@ -614,6 +630,14 @@ def api_incident_reopen(incident_id):
 @app.post("/api/incidents/archive-resolved")
 @require_auth
 def api_incidents_archive_resolved():
+    try:
+        return _api_incidents_archive_resolved()
+    except Exception:
+        app.logger.exception("api_incidents_archive_resolved failed")
+        return jsonify(error="request failed"), 503
+
+
+def _api_incidents_archive_resolved():
     payload = json_body(request.get_json(silent=True))
     raw_days = payload.get("days", request.args.get("days", 7))
     try:
@@ -990,15 +1014,21 @@ def api_firewall_status():
 
 
 def _payload_ip(payload):
-    try:
-        return str(ipaddress.ip_address(str(payload.get("ip", "")).strip()))
-    except ValueError:
-        return None
+    """Canonical plain IP from the JSON body; IPv6 zone ids are refused."""
+    return canonical_ip(payload.get("ip"))
 
 
 @app.post("/api/firewall/unblock")
 @require_auth
 def api_firewall_unblock():
+    try:
+        return _api_firewall_unblock()
+    except Exception:
+        app.logger.exception("api_firewall_unblock failed")
+        return jsonify(error="request failed"), 503
+
+
+def _api_firewall_unblock():
     ip = _payload_ip(json_body(request.get_json(silent=True)))
     if ip is None:
         return jsonify(error="a valid ip is required"), 400
@@ -1010,30 +1040,54 @@ def api_firewall_unblock():
     return jsonify(result=result.to_dict())
 
 
-MANUAL_BLOCK_MAX_MINUTES = 7 * 24 * 60
+MANUAL_BLOCK_MAX_MINUTES = 24 * 60
+# Manual blocks share the global rule cap with automatic ones: bound each user.
+MANUAL_BLOCK_QUOTA = 10
+manual_block_limiter = SlidingWindowLimiter(limit=20, window_seconds=600)
 
 
 @app.post("/api/firewall/block")
 @require_auth
 def api_firewall_block():
+    try:
+        return _api_firewall_block()
+    except Exception:
+        app.logger.exception("api_firewall_block failed")
+        return jsonify(error="request failed"), 503
+
+
+def _api_firewall_block():
     payload = json_body(request.get_json(silent=True))
     ip = _payload_ip(payload)
     if ip is None:
         return jsonify(error="a valid ip is required"), 400
     try:
         minutes = int(payload.get("minutes", 60))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return jsonify(error="minutes must be an integer"), 400
     if not 1 <= minutes <= MANUAL_BLOCK_MAX_MINUTES:
         return jsonify(error=f"minutes must be between 1 and {MANUAL_BLOCK_MAX_MINUTES}"), 400
+    user_id = g.current_user["user_id"]
+    limiter_key = f"manual-block:{user_id}"
+    if manual_block_limiter.blocked(limiter_key):
+        return _too_many("Too many manual block requests; try again later.")
+    manual_block_limiter.record(limiter_key)
     reason = str(payload.get("reason") or "manual block").strip()[:200]
     incident_id = payload.get("incident_id")
     incident = _visible_incident(str(incident_id)) if incident_id else None
+    blocks = firewall_manager.list_blocks()
+    if any(b["ip"] == ip and b["active"] for b in blocks) and not any(
+        b["ip"] == ip and b["active"] for b in _visible_blocks()
+    ):
+        return jsonify(error="this IP is already blocked by another rule"), 409
+    own_active = sum(1 for b in blocks if b["active"] and str(b.get("created_by")) == str(user_id))
+    if own_active >= MANUAL_BLOCK_QUOTA and not any(b["ip"] == ip and b["active"] for b in blocks):
+        return jsonify(error=f"manual block quota reached ({MANUAL_BLOCK_QUOTA} active per user)"), 409
     result = firewall_manager.block_ip(
         ip, minutes * 60, f"Manual block: {reason}",
         incident_id=incident["incident_id"] if incident else None,
         attack_type=incident.get("attack_type") if incident else None,
-        created_by=g.current_user["user_id"],
+        created_by=user_id,
     )
     if incident and result.applied:
         incident_manager.update_outcome(
@@ -1042,7 +1096,7 @@ def api_firewall_block():
         )
     AIIDPSApplication.publish_event(
         "firewall.manual_block", source_ip=ip, status=result.status.value, detail=result.detail,
-        minutes=minutes, owner_user_id=g.current_user["user_id"],
+        minutes=minutes, owner_user_id=user_id,
     )
     if not result.applied:
         return jsonify(error=result.detail or result.status.value, result=result.to_dict()), 409

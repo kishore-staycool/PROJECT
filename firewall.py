@@ -72,6 +72,8 @@ RETENTION_DAYS = 30
 SYSTEM_IPS_REFRESH_SECONDS = 300.0
 # Refusals/failures for one IP are reused for this long (no per-packet records).
 RECENT_OUTCOME_SECONDS = 30.0
+# A rule that could not be removed is retried after this (not every sweep).
+REMOVAL_RETRY_SECONDS = 60.0
 
 
 class FirewallStatus(str, Enum):
@@ -106,6 +108,7 @@ class BlockRecord:
     updated_at: float = 0.0
     duration_seconds: float = 0.0
     pending_unblock: bool = False
+    retry_at: float = 0.0
     protected_ip: str | None = None
     created_by: str | None = None
 
@@ -165,6 +168,35 @@ class BlockResult:
 # ---------------------------------------------------------------------------
 def rule_name(ip: str) -> str:
     return f"{RULE_PREFIX}{ip}"
+
+
+def canonical_ip(value) -> str | None:
+    """Canonical text of a plain IP address, or None.
+
+    Rejects IPv6 zone ids (``fe80::1%eth0``): ipaddress accepts them and
+    keeps the suffix, which would reach netsh arguments and defeat the
+    protected-IP comparison. IPv4-mapped IPv6 addresses become IPv4.
+    """
+    text = str(value if value is not None else "").strip()
+    if not text or "%" in text or len(text) > 45:
+        return None
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _canonical_set(values) -> set[str]:
+    """Canonical IPs from a provider (zone ids stripped for comparison only)."""
+    out = set()
+    for value in values or ():
+        ip = canonical_ip(str(value).split("%", 1)[0])
+        if ip:
+            out.add(ip)
+    return out
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -310,9 +342,18 @@ def parse_rule_output(text: str) -> list[dict[str, str]]:
 
 
 def rule_matches(text: str, ip: str) -> tuple[bool, str]:
-    """(ok, problem) for a CHIPI inbound block rule on ``ip``."""
-    rules = [r for r in parse_rule_output(text) if r.get("rule name", "").lower() == rule_name(ip).lower()]
+    """(ok, problem) for a CHIPI inbound block rule on ``ip``.
+
+    English netsh output is parsed field by field. On a non-English Windows
+    the labels are localised; then the rule is accepted when the exact rule
+    name and the remote IP both appear (``show rule`` already succeeded).
+    """
+    parsed = parse_rule_output(text)
+    rules = [r for r in parsed if r.get("rule name", "").lower() == rule_name(ip).lower()]
     if not rules:
+        lowered = (text or "").lower()
+        if not parsed and rule_name(ip).lower() in lowered and ip.lower() in lowered:
+            return True, ""
         return False, "rule not found"
     problems = []
     for rule in rules:
@@ -372,6 +413,7 @@ class FirewallManager:
         self._sweep_interval = float(sweep_interval)
 
         self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
         self._active: dict[str, BlockRecord] = {}
         self._history: list[BlockRecord] = []
         self._dirty: dict[str, BlockRecord] = {}
@@ -391,28 +433,33 @@ class FirewallManager:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def start(self) -> None:
-        """Load persisted blocks, reconcile, and start the worker (idempotent)."""
-        with self._lock:
+    def start(self, discover: bool = True) -> None:
+        """Load persisted blocks, reconcile, and start the worker (idempotent).
+
+        ``discover`` reads gateways / DNS servers (ipconfig) synchronously; the
+        lazy start from block_ip passes False so the packet thread never runs
+        ipconfig -- the worker discovers first and re-checks every IP before
+        any netsh call.
+        """
+        with self._start_lock:
             if self._started:
                 return
+            self._elevated = bool(self._safe_call(self._is_elevated_fn, False))
+            if self.mode == MODE_ENFORCE and not self._elevated:
+                logger.warning("Firewall mode is enforce but %s: no rule will be created", NOT_ADMIN_REASON)
+            if discover and self.mode == MODE_ENFORCE:
+                self._refresh_system_ips(force=True)
+            self._init_db()
+            self._reconcile()
+            self._stop.clear()
+            self._worker = threading.Thread(target=self._run, name="firewall-worker", daemon=True)
+            self._worker.start()
             self._started = True
-        self._elevated = bool(self._safe_call(self._is_elevated_fn, False))
-        if self.mode == MODE_ENFORCE and not self._elevated:
-            logger.warning("Firewall mode is enforce but %s: no rule will be created", NOT_ADMIN_REASON)
-        if self.mode == MODE_ENFORCE:
-            # Before the first block, know the gateways / DNS servers.
-            self._refresh_system_ips(force=True)
-        self._init_db()
-        self._reconcile()
-        self._stop.clear()
-        self._worker = threading.Thread(target=self._run, name="firewall-worker", daemon=True)
-        self._worker.start()
         logger.info("Firewall manager started: mode=%s elevated=%s cap=%d", self.mode, self._elevated, self.max_rules)
 
     def _ensure_started(self) -> None:
         if not self._started:
-            self.start()
+            self.start(discover=False)
 
     def shutdown(self, timeout: float = 30.0) -> None:
         """Stop the worker; optionally remove every CHIPI rule first."""
@@ -450,10 +497,10 @@ class FirewallManager:
     # ------------------------------------------------------------------
     def protected_reason(self, ip: str) -> str | None:
         """Why ``ip`` must never be blocked, or None when it may be."""
-        try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
+        text = canonical_ip(ip)
+        if text is None:
             return "invalid IP address"
+        addr = ipaddress.ip_address(text)
         if addr.is_unspecified:
             return "unspecified address"
         if addr.is_loopback:
@@ -464,12 +511,11 @@ class FirewallManager:
             return "multicast address"
         if addr.version == 4 and (str(addr) == "255.255.255.255" or addr.is_reserved):
             return "broadcast/reserved address"
-        text = str(addr)
-        if text in {str(x) for x in self._safe_call(self._local_ips_fn, set())}:
+        if text in _canonical_set(self._safe_call(self._local_ips_fn, set())):
             return "local IP of this machine"
-        if self._protected_ips_fn is not None and text in {
-            str(x) for x in self._safe_call(self._protected_ips_fn, set())
-        }:
+        if self._protected_ips_fn is not None and text in _canonical_set(
+            self._safe_call(self._protected_ips_fn, set())
+        ):
             return "registered protected endpoint"
         if text in self._system_ips:
             return "default gateway / DNS server / broadcast"
@@ -485,7 +531,7 @@ class FirewallManager:
         self._system_ips_at = now
         ips = self._safe_call(self._system_ips_fn, None)
         if ips is not None:
-            self._system_ips = {str(x) for x in ips}
+            self._system_ips = _canonical_set(ips)
         self._system_ips_ready.set()
 
     @staticmethod
@@ -512,10 +558,10 @@ class FirewallManager:
 
     def _block_ip(self, ip, duration_seconds, reason, incident_id, attack_type,
                   protected_ip=None, created_by=None) -> BlockResult:
-        try:
-            ip = str(ipaddress.ip_address(str(ip).strip()))
-        except ValueError:
-            return BlockResult(FirewallStatus.FAILED, str(ip), detail="invalid IP address", mode=self.mode)
+        canonical = canonical_ip(ip)
+        if canonical is None:
+            return BlockResult(FirewallStatus.FAILED, str(ip)[:64], detail="invalid IP address", mode=self.mode)
+        ip = canonical
         if self.mode == MODE_OFF:
             return BlockResult(FirewallStatus.ALERT_ONLY, ip, detail="firewall mode is off", mode=self.mode)
         self._ensure_started()
@@ -566,15 +612,16 @@ class FirewallManager:
                     record.status = FirewallStatus.FAILED
                     record.detail = "firewall worker queue full"
                     self._finish(record)
-                    return self._result(record, new=True)
+                    return self._remember(self._result(record, new=True), now)
             self._active[ip] = record
             return self._result(record, new=True)
 
     def unblock_ip(self, ip: str) -> BlockResult:
-        try:
-            ip = str(ipaddress.ip_address(str(ip).strip()))
-        except ValueError:
-            return BlockResult(FirewallStatus.FAILED, str(ip), detail="invalid IP address", mode=self.mode)
+        canonical = canonical_ip(ip)
+        if canonical is None:
+            return BlockResult(FirewallStatus.FAILED, str(ip)[:64], detail="invalid IP address", mode=self.mode)
+        ip = canonical
+        finished = None
         with self._lock:
             self._recent.pop(ip, None)
             record = self._active.get(ip)
@@ -586,7 +633,14 @@ class FirewallManager:
                 record.detail = "unblocked manually"
                 record.updated_at = self._clock()
                 self._finish(record)
-                return self._result(record)
+                finished = record
+        if finished is not None:
+            self._notify(finished)  # outside the lock
+            return self._result(finished)
+        with self._lock:
+            record = self._active.get(ip)
+            if record is None:
+                return BlockResult(FirewallStatus.FAILED, ip, detail="no active block for this IP", mode=self.mode)
             if not self.elevated or self.mode != MODE_ENFORCE:
                 return BlockResult(FirewallStatus.FAILED, ip, detail=NOT_ADMIN_REASON if not self.elevated
                                    else f"firewall mode is {self.mode}; rule cannot be removed",
@@ -678,6 +732,8 @@ class FirewallManager:
     # Worker (the only thread that runs netsh)
     # ------------------------------------------------------------------
     def _run(self) -> None:
+        if self.mode == MODE_ENFORCE and not self._system_ips_ready.is_set():
+            self._refresh_system_ips(force=True)
         next_sweep = 0.0
         while not self._stop.is_set():
             try:
@@ -748,6 +804,9 @@ class FirewallManager:
             record.updated_at = self._clock()
             if record.status is not FirewallStatus.BLOCKED:
                 self._finish(record)
+                # Same IP again within RECENT_OUTCOME_SECONDS reuses this result:
+                # a failing netsh is not retried for every attack packet.
+                self._remember(self._result(record), record.updated_at)
             else:
                 with self._lock:
                     self._dirty[record.block_id] = record
@@ -755,6 +814,9 @@ class FirewallManager:
         elif kind == "unblock":
             self._remove(record, FirewallStatus.UNBLOCKED, "unblocked manually")
         elif kind == "ensure":
+            if self.protected_reason(ip):
+                record.expires_at = self._clock()  # protected now: remove it on the next sweep
+                return
             ok, out, _ = self._netsh("show", "rule", f"name={rule_name(ip)}")
             if not (ok and rule_matches(out, ip)[0]):
                 ok, problem = self._add_and_verify(ip)
@@ -763,6 +825,7 @@ class FirewallManager:
                 record.updated_at = self._clock()
                 if not ok:
                     self._finish(record)
+                    self._remember(self._result(record), record.updated_at)
                 with self._lock:
                     self._dirty[record.block_id] = record
                 self._notify(record)
@@ -778,13 +841,18 @@ class FirewallManager:
                         self._dirty[record.block_id] = record
                 return False
             ok, out, err = self._netsh("delete", "rule", f"name={rule_name(record.ip)}")
-            if not ok and "no rules match" not in (out + err).lower():
-                record.detail = f"rule removal failed: {(err or out).strip()[:200]}"
+            # A failed delete is fine when the rule is gone (exit code of show,
+            # not its localised text, decides).
+            if not ok and self._netsh("show", "rule", f"name={rule_name(record.ip)}")[0]:
+                problem = f"rule removal failed: {(err or out).strip()[:200]}"
+                record.retry_at = self._clock() + REMOVAL_RETRY_SECONDS
                 record.pending_unblock = False
-                self.last_error = record.detail
-                with self._lock:
-                    self._dirty[record.block_id] = record
-                self._notify(record)
+                self.last_error = problem
+                if record.detail != problem:
+                    record.detail = problem
+                    with self._lock:
+                        self._dirty[record.block_id] = record
+                    self._notify(record)
                 return False
         record.status = final
         record.detail = detail
@@ -798,7 +866,7 @@ class FirewallManager:
         now = self._clock()
         with self._lock:
             due = [r for r in self._active.values()
-                   if r.expires_at <= now and r.status is not FirewallStatus.PENDING]
+                   if r.expires_at <= now and r.status is not FirewallStatus.PENDING and r.retry_at <= now]
         for record in due:
             self._remove(record, FirewallStatus.EXPIRED, "block expired")
 
@@ -854,6 +922,7 @@ class FirewallManager:
         with self._lock:
             if not self._dirty:
                 return
+            pending = list(self._dirty.values())
             rows = [
                 (r.block_id, r.ip, r.reason, r.incident_id, r.attack_type, r.created_at, r.expires_at,
                  r.status.value, r.mode, r.detail, r.updated_at, r.duration_seconds, r.protected_ip, r.created_by)
@@ -872,6 +941,9 @@ class FirewallManager:
                 )
         except sqlite3.Error:
             logger.exception("Failed to persist %d firewall block record(s)", len(rows))
+            with self._lock:
+                for record in pending:
+                    self._dirty.setdefault(record.block_id, record)
 
     def _reconcile(self) -> None:
         """Restore persisted blocks; expired ones are removed by the first sweep."""
@@ -902,6 +974,14 @@ class FirewallManager:
                     duration_seconds=data["duration_seconds"] or 0.0,
                     protected_ip=data.get("protected_ip"), created_by=data.get("created_by"),
                 )
+                if status in _ACTIVE_STATES and canonical_ip(record.ip) != record.ip:
+                    logger.warning("Ignoring persisted block with invalid IP %r", record.ip[:64])
+                    continue
+                if status in _ACTIVE_STATES and record.ip in self._active:
+                    record.status = FirewallStatus.EXPIRED  # duplicate row for the same IP
+                    record.detail = "duplicate record superseded"
+                    self._dirty[record.block_id] = record
+                    continue
                 if status in _ACTIVE_STATES and record.ip not in self._active:
                     if status is FirewallStatus.PENDING:
                         record.status = FirewallStatus.BLOCKED  # may exist; "ensure" verifies it

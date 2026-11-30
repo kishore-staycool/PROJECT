@@ -70,7 +70,7 @@ class Clock:
         return self.t
 
 
-def _manager(tmp_path, mode="enforce", runner=None, elevated=True, clock=None, **kw):
+def _manager(tmp_path, mode="enforce", runner=None, elevated=True, clock=None, start=True, **kw):
     kw.setdefault("local_ips", lambda: {"10.0.0.5", "127.0.0.1"})
     kw.setdefault("protected_ips", lambda: {"10.0.0.5"})
     kw.setdefault("system_ips", lambda: {"10.0.0.1", "8.8.8.8", "10.0.0.255"})
@@ -79,6 +79,8 @@ def _manager(tmp_path, mode="enforce", runner=None, elevated=True, clock=None, *
         is_elevated=lambda: elevated, clock=clock or Clock(), sweep_interval=0.02,
         allowlist=kw.pop("allowlist", "172.16.0.0/12, 198.51.100.9"), max_rules=kw.pop("max_rules", 100), **kw,
     )
+    if start:
+        mgr.start()  # as app.main() does: gateways/DNS known before the first block
     return mgr
 
 
@@ -255,7 +257,6 @@ def test_restart_reconcile(tmp_path):
     clock.t += 120  # the short block expired while CHIPI was down
     netsh.calls.clear()
     again = _manager(tmp_path, runner=netsh, clock=clock)
-    again.start()
     assert _wait(lambda: again.status()["active_rules"] == 1)
     remaining = again.list_blocks(include_history=False)
     assert [b["ip"] for b in remaining] == ["203.0.113.11"]
@@ -276,7 +277,6 @@ def test_restart_recreates_missing_rule(tmp_path):
     mgr.shutdown()
     netsh.rules.clear()  # someone deleted it in Windows
     again = _manager(tmp_path, runner=netsh, clock=clock)
-    again.start()
     assert _wait(lambda: f"CHIPI_BLOCK_{ATTACKER}" in netsh.rules)
     again.shutdown()
 
@@ -386,3 +386,89 @@ def test_parse_ipconfig_extracts_gateways_dns_and_broadcast():
 
 def test_unknown_mode_defaults_to_dry_run(tmp_path):
     assert FirewallManager(mode="banana", db_path=str(tmp_path / "x.db")).mode == "dry_run"
+
+
+@pytest.mark.parametrize("bad", ["fe80::1%eth0", "2001:db8::1%x y", "10.0.0.1 ", "1.2.3", "", None, "a" * 80])
+def test_zone_ids_and_garbage_are_rejected(bad):
+    assert firewall.canonical_ip(bad) is None or bad == "10.0.0.1 "
+    assert firewall.canonical_ip("10.0.0.1 ") == "10.0.0.1"
+
+
+def test_ipv4_mapped_ipv6_is_unwrapped_and_protected(tmp_path):
+    netsh = FakeNetsh()
+    mgr = _manager(tmp_path, runner=netsh)
+    assert firewall.canonical_ip("::ffff:10.0.0.1") == "10.0.0.1"
+    assert mgr.block_ip("::ffff:10.0.0.1", 60).status is FirewallStatus.SKIPPED_PROTECTED  # the gateway
+    assert mgr.block_ip("fe80::1%12", 60).status is FirewallStatus.FAILED
+    time.sleep(0.05)
+    assert netsh.calls == []
+    mgr.shutdown()
+
+
+def test_async_failure_is_not_retried_per_packet(tmp_path):
+    netsh = FakeNetsh(fail_add=True)
+    mgr = _manager(tmp_path, runner=netsh)
+    mgr.block_ip(ATTACKER, 60)
+    assert _wait(lambda: mgr.list_blocks() and mgr.list_blocks()[0]["status"] == "FAILED")
+    calls = len(netsh.calls)
+    for _ in range(100):  # the attack goes on
+        assert mgr.block_ip(ATTACKER, 60).status is FirewallStatus.FAILED
+    time.sleep(0.1)
+    assert len(netsh.calls) == calls and len(mgr.list_blocks()) == 1
+    mgr.shutdown()
+
+
+def test_localised_netsh_output_is_verified_by_name_and_ip(tmp_path):
+    german = ("Regelname:                            CHIPI_BLOCK_192.168.56.101\n"
+              "----------------------------------------------------------------------\n"
+              "Aktiviert:                            Ja\nRichtung:                             Eingehend\n"
+              "Remote-IP:                            192.168.56.101/32\nAktion:                               Blockieren\nOK.\n")
+    mgr = _manager(tmp_path, runner=FakeNetsh(show_override=german))
+    mgr.block_ip(ATTACKER, 60)
+    assert _wait(lambda: mgr.list_blocks()[0]["status"] == "BLOCKED")
+    mgr.shutdown()
+
+
+def test_failed_rule_removal_backs_off(tmp_path):
+    clock = Clock()
+
+    class StickyNetsh(FakeNetsh):
+        def __call__(self, args):
+            if args[3] == "delete" and self.sticky:
+                self.calls.append(list(args))
+                return False, "", "Access is denied."
+            return super().__call__(args)
+
+    netsh = StickyNetsh()
+    netsh.sticky = False
+    mgr = _manager(tmp_path, runner=netsh, clock=clock)
+    mgr.block_ip(ATTACKER, 60)
+    assert _wait(lambda: mgr.list_blocks()[0]["status"] == "BLOCKED")
+    netsh.sticky = True
+    clock.t += 61
+    assert _wait(lambda: "removal failed" in (mgr.list_blocks()[0]["detail"] or ""))
+    deletes = netsh.verbs().count("delete")
+    time.sleep(0.3)  # many sweeps, but the retry waits REMOVAL_RETRY_SECONDS
+    assert netsh.verbs().count("delete") == deletes
+    netsh.sticky = False
+    clock.t += firewall.REMOVAL_RETRY_SECONDS + 1
+    assert _wait(lambda: mgr.list_blocks()[0]["status"] == "EXPIRED")
+    mgr.shutdown()
+
+
+def test_lazy_start_never_runs_discovery_on_caller(tmp_path):
+    seen = []
+    mgr = FirewallManager(mode="enforce", db_path=str(tmp_path / "lazy.db"), runner=FakeNetsh(),
+                          is_elevated=lambda: True, local_ips=lambda: set(),
+                          system_ips=lambda: seen.append(threading.current_thread().name) or {"10.0.0.1"},
+                          sweep_interval=0.02)
+    netsh = mgr._runner
+    first = mgr.block_ip("10.0.0.1", 60)  # the gateway; maybe not known yet on this thread
+    if first.status is FirewallStatus.PENDING:  # refused by the worker's re-check instead
+        assert _wait(lambda: mgr.list_blocks() and mgr.list_blocks()[0]["status"] == "SKIPPED_PROTECTED")
+    else:
+        assert first.status is FirewallStatus.SKIPPED_PROTECTED
+    assert _wait(lambda: bool(seen))
+    assert all(name == "firewall-worker" for name in seen)
+    assert "add" not in netsh.verbs()
+    mgr.shutdown()

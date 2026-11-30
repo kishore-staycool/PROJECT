@@ -346,3 +346,34 @@ def test_claim_alert_retries_after_window():
     assert mgr.claim_alert(inc.incident_id, now=301) is True  # undelivered: one retry later
     mgr.mark_alert_sent(inc.incident_id)
     assert mgr.claim_alert(inc.incident_id, now=10_000) is False  # delivered: done for HIGH
+
+
+def test_manual_block_rejects_zone_ids_and_overflow(app_module, client, env, monkeypatch):
+    _user_with_endpoint(app_module, client, monkeypatch)
+    assert client.post("/api/firewall/block", json={"ip": "fe80::1%eth0 x", "minutes": 5}).status_code == 400
+    resp = client.post("/api/firewall/block", data='{"ip": "203.0.113.5", "minutes": 1e999}',
+                       content_type="application/json")
+    assert resp.status_code == 400
+    assert client.post("/api/firewall/block", json={"ip": "203.0.113.5", "minutes": 2000}).status_code == 400
+
+
+def test_manual_block_quota_and_foreign_rule(app_module, client, env, monkeypatch):
+    _user_with_endpoint(app_module, client, monkeypatch)
+    monkeypatch.setattr(app_module, "MANUAL_BLOCK_QUOTA", 2)
+    assert client.post("/api/firewall/block", json={"ip": "203.0.113.31", "minutes": 5}).status_code == 200
+    assert client.post("/api/firewall/block", json={"ip": "203.0.113.32", "minutes": 5}).status_code == 200
+    resp = client.post("/api/firewall/block", json={"ip": "203.0.113.33", "minutes": 5})
+    assert resp.status_code == 409 and "quota" in resp.get_json()["error"]
+    # re-blocking one of your own IPs (extending it) is still allowed at the quota
+    assert client.post("/api/firewall/block", json={"ip": "203.0.113.31", "minutes": 10}).status_code == 200
+    env.fw.block_ip("203.0.113.40", 600, "other user's block", created_by="424242")
+    resp = client.post("/api/firewall/block", json={"ip": "203.0.113.40", "minutes": 5})
+    assert resp.status_code == 409 and "another rule" in resp.get_json()["error"]
+
+
+def test_manual_block_is_rate_limited(app_module, client, env, monkeypatch):
+    _user_with_endpoint(app_module, client, monkeypatch)
+    monkeypatch.setattr(app_module, "manual_block_limiter", app_module.SlidingWindowLimiter(limit=2, window_seconds=600))
+    codes = [client.post("/api/firewall/block", json={"ip": "203.0.113.50", "minutes": 5}).status_code
+             for _ in range(3)]
+    assert codes[:2] == [200, 200] and codes[2] == 429

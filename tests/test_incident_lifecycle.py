@@ -250,3 +250,56 @@ def test_block_alert_claimed_once():
     inc, _ = _ingest(mgr)
     assert mgr.claim_block_alert(inc.incident_id) is True
     assert mgr.claim_block_alert(inc.incident_id) is False
+
+
+def test_packet_path_does_no_sqlite_io(tmp_path, monkeypatch):
+    mgr = IncidentManager(idle_seconds=900, max_incidents=2, db_path=str(tmp_path / "io.db"))
+
+    def no_io():
+        raise AssertionError("SQLite opened on the packet path")
+
+    monkeypatch.setattr(mgr, "_connect", no_io)
+    for i in range(5):  # new incidents, updates, idle split, pruning
+        inc, _ = _ingest(mgr, src=f"1.1.1.{i}", ts=10.0 * i)
+        mgr.update_outcome(inc.incident_id, firewall_status="DRY_RUN", policy_action="BLOCK")
+        mgr.claim_block_alert(inc.incident_id)
+    _ingest(mgr, src="1.1.1.4", ts=5000.0)
+
+
+def test_flush_writes_latest_state_and_deletes(tmp_path):
+    db = str(tmp_path / "f.db")
+    mgr = IncidentManager(idle_seconds=900, db_path=db)
+    inc, _ = _ingest(mgr, ts=1.0)
+    mgr.update_outcome(inc.incident_id, firewall_status="BLOCKED")
+    mgr.resolve(inc.incident_id)  # flushes
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT status, firewall_status FROM incidents").fetchone() == ("RESOLVED", "BLOCKED")
+    mgr.archive_resolved(0, now=10 ** 9)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM incidents").fetchone() == (0,)
+
+
+def test_pending_never_overwrites_final_firewall_result():
+    mgr = IncidentManager()
+    inc, _ = _ingest(mgr)
+    mgr.update_outcome(inc.incident_id, firewall_status="BLOCKED")
+    mgr.update_outcome(inc.incident_id, firewall_status="PENDING")
+    assert mgr.get(inc.incident_id)["firewall_status"] == "BLOCKED"
+    mgr.update_outcome(inc.incident_id, firewall_status="EXPIRED")
+    assert mgr.get(inc.incident_id)["firewall_status"] == "EXPIRED"
+
+
+def test_unknown_status_is_rejected():
+    mgr = IncidentManager()
+    inc, _ = _ingest(mgr)
+    with pytest.raises(ValueError):
+        mgr.update_outcome(inc.incident_id, status="EXPLODED")
+
+
+def test_corrupt_persisted_row_is_skipped(tmp_path):
+    db = str(tmp_path / "corrupt.db")
+    _legacy_db(db, [("INC-GOOD", "1.1.1.1", 1_000_000.0 - 10), ("INC-BAD", "1.1.1.2", 1_000_000.0 - 20)])
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE incidents SET detection_methods_json='{not json' WHERE incident_id='INC-BAD'")
+    mgr = IncidentManager(idle_seconds=900, db_path=db, clock=Clock(1_000_000.0))
+    assert mgr.get("INC-GOOD") is not None and mgr.get("INC-BAD") is None
