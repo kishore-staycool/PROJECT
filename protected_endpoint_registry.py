@@ -9,24 +9,46 @@ destination IP a protected asset?" at runtime.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any, Optional, Set
 
 logger = logging.getLogger(__name__)
+
+# active_protected_ips() is called for every captured packet; it used to open a
+# SQLite connection and run a 3-table join each time. Endpoint changes made
+# through the API call invalidate(), so the TTL only bounds staleness for
+# changes made outside this process.
+ACTIVE_IPS_CACHE_TTL_SECONDS = 2.0
 
 
 class ProtectedEndpointRegistry:
     """Registry of protected endpoints owned by authenticated users."""
 
-    def __init__(self, auth_store):
+    def __init__(self, auth_store, cache_ttl: float = ACTIVE_IPS_CACHE_TTL_SECONDS):
         self.auth_store = auth_store
+        self.cache_ttl = cache_ttl
+        self._cache_lock = threading.Lock()
+        self._cache: tuple[float, frozenset[str]] | None = None
+
+    def invalidate(self) -> None:
+        """Drop the cached protected-IP set (call after any endpoint change)."""
+        with self._cache_lock:
+            self._cache = None
 
     def active_protected_ips(self) -> Set[str]:
         """Return all currently active protected IPs across all users."""
+        cached = self._cache
+        if cached is not None and time.monotonic() - cached[0] < self.cache_ttl:
+            return set(cached[1])
         try:
-            return set(self.auth_store.list_active_protected_ips())
+            ips = frozenset(self.auth_store.list_active_protected_ips())
         except Exception as exc:
             logger.warning("Failed to list active protected IPs: %s", exc)
             return set()
+        with self._cache_lock:
+            self._cache = (time.monotonic(), ips)
+        return set(ips)
 
     def match_packet(self, source_ip: str, destination_ip: str) -> Optional[str]:
         """Return the protected IP if either source or destination is protected.

@@ -10,6 +10,8 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import threading
+import time
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -212,6 +214,37 @@ def get_interfaces() -> list[NetworkInterface]:
     if not names:
         return [NetworkInterface(name="default", addresses=tuple(local_ips))]
     return [NetworkInterface(name=name, addresses=(), up=None, kind=_classify_kind(name, None)) for _, name in names]
+
+
+LOCAL_IPS_CACHE_TTL_SECONDS = 5.0
+_local_ips_lock = threading.Lock()
+_local_ips_cache: tuple[float, frozenset[str]] | None = None
+
+
+def get_local_ips_cached(max_age: float = LOCAL_IPS_CACHE_TTL_SECONDS) -> set[str]:
+    """get_local_ips() memoised for ``max_age`` seconds (returns a fresh set).
+
+    get_local_ips() does a hostname lookup (DNS/NetBIOS, can block for seconds
+    on Windows) plus two UDP routing probes; the packet pipeline needs the
+    answer for every packet. Address changes are picked up within max_age.
+    """
+    global _local_ips_cache
+    now = time.monotonic()
+    cached = _local_ips_cache
+    if cached is not None and now - cached[0] < max_age:
+        return set(cached[1])
+    with _local_ips_lock:
+        cached = _local_ips_cache
+        if cached is not None and time.monotonic() - cached[0] < max_age:
+            return set(cached[1])
+        ips = frozenset(get_local_ips())
+        _local_ips_cache = (time.monotonic(), ips)
+        return set(ips)
+
+
+def clear_local_ips_cache() -> None:
+    global _local_ips_cache
+    _local_ips_cache = None
 
 
 def is_local_ip(ip: str, local_ips: set[str] | None = None) -> bool:

@@ -61,7 +61,7 @@ from incident_manager import incident_manager
 from notification_service import IncidentEmailNotifier
 from sniffer import PacketSniffer
 from interface_selection import select_interface
-from network_identity import get_interfaces, get_local_ips, is_local_ip
+from network_identity import get_interfaces, get_local_ips, get_local_ips_cached, is_local_ip
 from runtime_config import load_config
 from runtime_observer_api import create_runtime_observer_blueprint
 from settings_api import create_settings_blueprint
@@ -392,7 +392,30 @@ def api_incidents():
         return jsonify(error="incidents unavailable"), 503
 
 
-def usable_interface_addresses():
+INTERFACE_CACHE_TTL_SECONDS = 10.0
+_interface_cache_lock = threading.Lock()
+_interface_cache: tuple[float, list] | None = None
+
+
+def usable_interface_addresses(max_age: float = INTERFACE_CACHE_TTL_SECONDS):
+    """Usable IPv4 addresses per non-loopback interface.
+
+    Interface enumeration (Scapy conf.ifaces + psutil) costs ~200 ms and
+    GET /api/endpoints is polled by the dashboard, so results are reused for
+    ``max_age`` seconds. /api/endpoints/detect passes max_age=0 (always live).
+    """
+    global _interface_cache
+    with _interface_cache_lock:
+        cached = _interface_cache
+        if cached is not None and time.monotonic() - cached[0] < max_age:
+            return [dict(entry) for entry in cached[1]]
+    usable = _read_usable_interface_addresses()
+    with _interface_cache_lock:
+        _interface_cache = (time.monotonic(), usable)
+    return [dict(entry) for entry in usable]
+
+
+def _read_usable_interface_addresses():
     """Current usable IPv4 addresses per non-loopback interface (read live)."""
     usable = []
     for iface in get_interfaces():
@@ -484,7 +507,7 @@ def annotate_endpoints_with_current_addresses(endpoints):
 @require_auth
 def api_endpoints_detect():
     try:
-        usable = usable_interface_addresses()
+        usable = usable_interface_addresses(max_age=0)
     except Exception as exc:
         app.logger.exception("Interface detection failed")
         return jsonify(error=f"Interface detection failed: {exc}"), 503
@@ -958,6 +981,9 @@ class AIIDPSApplication:
             return True
 
     def reconcile_after_endpoint_change(self):
+        invalidate = getattr(self.endpoint_registry, "invalidate", None)
+        if callable(invalidate):
+            invalidate()
         with self.state_lock:
             state = self.state
             current_interface = self.selected_interface
@@ -1405,7 +1431,7 @@ class AIIDPSApplication:
             protected_ip = dst_ip if inbound else src_ip
             direction = "INBOUND" if inbound else "OUTBOUND"
             packet_size = len(packet)
-            local_ips = set(get_local_ips())
+            local_ips = get_local_ips_cached()
 
             # Track every endpoint-touching packet so locally-initiated flows
             # are known before their inbound replies arrive.

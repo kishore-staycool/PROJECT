@@ -39,7 +39,7 @@ import time
 import uuid
 from pathlib import Path
 
-from network_identity import get_local_ips
+from network_identity import get_local_ips_cached
 
 logger = logging.getLogger(__name__)
 
@@ -356,7 +356,7 @@ def _derive_verification_status(detection, direction: str | None = None) -> str:
         return "UNKNOWN"
     src_ip = getattr(detection, "src_ip", None)
     try:
-        local_ips = get_local_ips()
+        local_ips = get_local_ips_cached()
     except Exception:
         local_ips = set()
     if src_ip in local_ips:
@@ -423,7 +423,7 @@ def record_packet(
 
     if direction is None:
         try:
-            local_ips = get_local_ips()
+            local_ips = get_local_ips_cached()
         except Exception:
             local_ips = set()
         direction = "OUTBOUND" if src_ip in local_ips else ("INBOUND" if dst_ip in local_ips else "UNKNOWN")

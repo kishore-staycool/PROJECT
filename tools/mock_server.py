@@ -188,6 +188,9 @@ def build_app(pps: float):
         return ip == FAKE_PROTECTED_IP or network_identity.is_local_ip(ip, local_ips)
 
     app_module.get_local_ips = local_ips_with_fake
+    app_module.get_local_ips_cached = local_ips_with_fake
+    import capture_session
+    capture_session.get_local_ips_cached = local_ips_with_fake
     app_module.is_local_ip = is_local_with_fake
     app_module.resolve_capture_interface = lambda config, names=None: FAKE_INTERFACE
     app_module.ids_app.sniffer_factory = lambda interface=None: FakeSniffer(interface, pps=pps)
