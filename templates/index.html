@@ -101,7 +101,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeo
 /* fetch only what the visible view needs, in parallel */
 async function pollOnce(){const v=APP.view,need={health:api('/api/runtime/health'),incidents:api('/api/incidents'),risk:api('/api/risk/history?limit=250'),blocks:api('/api/firewall/blocks')};
 if(TRAFFIC_VIEWS.has(v))need.traffic=api('/api/traffic/live?limit=250');
-if(APP.endpointsStale||v==='endpoints'||v==='protected-assets'||POLL.tick%6===0)need.endpoints=api('/api/endpoints');
+need.endpoints=api('/api/endpoints');
 POLL.tick++;const keys=Object.keys(need);
 try{const vals=await Promise.all(Object.values(need)),d=Object.fromEntries(keys.map((k,n)=>[k,vals[n]]));if(!APP.user)return false;
 APP.health=d.health;APP.incidents=d.incidents.incidents||[];APP.risk=d.risk.risk_history||[];APP.blocks=d.blocks.blocks||[];if(d.traffic)APP.traffic=d.traffic.traffic||[];if(d.endpoints){APP.endpoints=d.endpoints.endpoints||[];APP.endpointsStale=false}
