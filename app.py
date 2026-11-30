@@ -134,10 +134,14 @@ def json_body(payload) -> dict:
 
 
 def auth_user(session_token):
+    # Looks up the module-global at call time (tests can still swap
+    # ``app.auth_store``). The previous ``import app`` here re-executed this
+    # whole module on the first request when started as ``python app.py``
+    # (module name ``__main__``), creating a second Flask app, runtime and
+    # AuthStore.
     if not session_token:
         return None
-    import app as app_module
-    return app_module.auth_store.resolve_session(session_token)
+    return auth_store.resolve_session(session_token)
 
 
 def current_user_protected_ips():
