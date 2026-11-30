@@ -57,7 +57,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
-from feature_extractor import extract_flow_features, ordered_model_vector
+from feature_extractor import FEATURE_NAMES, extract_flow_features, ordered_model_vector
 
 from scapy.layers.inet import IP, TCP, UDP
 from scapy.packet import Packet
@@ -347,6 +347,29 @@ def _load_ai_model():
             logger.exception(_ai_error)
 
 
+def _model_input(estimator: Any, feature_vector: List[float]):
+    """2-D input row for a fitted sklearn estimator.
+
+    An estimator fitted on a pandas DataFrame records ``feature_names_in_``;
+    giving it a bare ndarray makes sklearn warn on EVERY prediction ("X does
+    not have valid feature names, but MinMaxScaler was fitted with feature
+    names"). When the fitted names are exactly feature_names.json (the order
+    ordered_model_vector() produces), the row is passed as a DataFrame with
+    those columns. Otherwise the ndarray is kept, exactly as before. Values
+    and column order are identical either way, so scores do not change.
+    """
+    import numpy as np
+
+    fitted_names = getattr(estimator, "feature_names_in_", None)
+    if fitted_names is not None and list(fitted_names) == list(FEATURE_NAMES):
+        try:
+            import pandas as pd
+        except ImportError:  # e.g. a build without pandas: previous behaviour
+            return np.array([feature_vector])
+        return pd.DataFrame([feature_vector], columns=list(FEATURE_NAMES))
+    return np.array([feature_vector])
+
+
 def _predict_ai(features: Dict[str, float]) -> tuple[float, Optional[str]]:
     """
     Predict class probability and class using AI model.
@@ -363,7 +386,7 @@ def _predict_ai(features: Dict[str, float]) -> tuple[float, Optional[str]]:
         import numpy as np
 
         feature_vector = ordered_model_vector(features)
-        X = np.array([feature_vector])
+        X = _model_input(_ai_scaler, feature_vector)
 
         X_scaled = _ai_scaler.transform(X)
 
@@ -439,7 +462,7 @@ def _predict_anomaly(features: Dict[str, float]) -> float:
         import numpy as np
 
         feature_vector = ordered_model_vector(features)
-        X = np.array([feature_vector])
+        X = _model_input(_anomaly_model, feature_vector)
 
         score = float(_anomaly_model.score_samples(X)[0])
         return max(0.0, min(1.0, -score))
