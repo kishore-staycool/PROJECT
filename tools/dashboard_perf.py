@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--password", default="Bench-Passw0rd!x")
     parser.add_argument("--cpu-throttle", type=float, default=1.0,
                         help="Chrome CPU throttling rate (4 = 4x slower) to expose render cost")
+    parser.add_argument("--view", default="dashboard",
+                        help="dashboard view to keep open while polling (dashboard, incidents, firewall, ...)")
     parser.add_argument("--json-out")
     args = parser.parse_args()
 
@@ -68,8 +70,12 @@ def main():
         resources = page.evaluate("""() => performance.getEntriesByType('resource')
             .filter(r => !r.name.includes('/api/'))
             .map(r => ({name: r.name.split('/').pop().split('?')[0] || r.name, kb: Math.round((r.transferSize || r.encodedBodySize)/1024), ms: Math.round(r.duration)}))""")
+        if args.view != "dashboard":
+            page.evaluate("v => navigate(v)", args.view)
+            page.wait_for_timeout(3000)
         heap_start = page.evaluate("() => performance.memory ? performance.memory.usedJSHeapSize : null")
-        lt_start = page.evaluate("() => ({...window.__lt})")
+        # "max" during polling must not include page-load tasks
+        lt_start = page.evaluate("() => { const s = {...window.__lt}; window.__lt.max = 0; return s; }")
         api_start = requests["api"]
 
         page.wait_for_timeout(args.minutes * 60 * 1000)
@@ -96,6 +102,7 @@ def main():
             "api_requests_during_polling": requests["api"] - api_start,
             "minutes": args.minutes,
             "cpu_throttle": args.cpu_throttle,
+            "view": args.view,
             "dom_nodes_end": dom_nodes,
         }
         print(json.dumps(result, indent=1))

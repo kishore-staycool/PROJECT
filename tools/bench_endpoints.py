@@ -24,6 +24,8 @@ POLLED = [
     "/api/endpoints",
     "/api/traffic/live?limit=250",
     "/api/incidents",
+    "/api/incidents?status=active&limit=500",
+    "/api/firewall/status",
     "/api/risk/history?limit=250",
     "/api/firewall/blocks",
     "/api/preferences/notifications",
