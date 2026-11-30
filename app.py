@@ -528,7 +528,6 @@ def api_endpoints():
         asset_inventory.upsert(
             local_ip,
             name=device_name,
-            ip=local_ip,
             criticality=payload.get("criticality", "MEDIUM"),
             status="PROTECTED",
         )
