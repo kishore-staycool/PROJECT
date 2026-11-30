@@ -58,7 +58,7 @@ from dashboard_state import (
 )
 from event_bus import event_bus
 from incident_manager import incident_manager
-from notification_service import IncidentEmailNotifier
+from notification_service import AsyncAlertDispatcher, IncidentEmailNotifier
 from sniffer import PacketSniffer
 from interface_selection import select_interface
 from network_identity import get_interfaces, get_local_ips, get_local_ips_cached, is_local_ip
@@ -127,6 +127,8 @@ def warm_up_models_async() -> threading.Thread:
 
 auth_store = AuthStore(os.getenv("IDPS_AUTH_DB", "data/idps.db"))
 incident_email_notifier = IncidentEmailNotifier(auth_store)
+# Incident e-mails are delivered off the packet thread (see AsyncAlertDispatcher).
+alert_dispatcher = AsyncAlertDispatcher()
 
 
 def create_app() -> Flask:
@@ -1341,17 +1343,17 @@ class AIIDPSApplication:
             recon_incident.setdefault("src_ip", detection.src_ip)
             recon_incident.setdefault("dst_ip", detection.dst_ip)
             try:
-                delivered = incident_email_notifier.notify(
-                    protected_ip=protected_ip,
-                    severity=dashboard_severity,
-                    incident=recon_incident,
-                    policy_action="MONITOR",
-                    firewall_status="NOT_APPLICABLE",
-                )
-                if delivered:
-                    incident_manager.mark_alert_sent(incident.incident_id)
-                    self.publish_event(
-                        "alert.sent",
+                self.dispatch_alert(
+                    incident.incident_id,
+                    dashboard_severity,
+                    dict(
+                        protected_ip=protected_ip,
+                        severity=dashboard_severity,
+                        incident=recon_incident,
+                        policy_action="MONITOR",
+                        firewall_status="NOT_APPLICABLE",
+                    ),
+                    dict(
                         incident_id=incident.incident_id,
                         source_ip=detection.src_ip,
                         destination_ip=detection.dst_ip,
@@ -1359,7 +1361,8 @@ class AIIDPSApplication:
                         attack_type=detection.attack_type,
                         classification="RECONNAISSANCE",
                         owner_user_id=owner_user_id,
-                    )
+                    ),
+                )
             except Exception:
                 logger.exception("Reconnaissance email notification failed")
         except Exception:
@@ -1679,18 +1682,17 @@ class AIIDPSApplication:
                 record_block(detection.to_dict(), policy.to_dict())
 
             if incident_manager.should_send_alert(incident.incident_id):
-                delivered = incident_email_notifier.notify(
-                    protected_ip=protected_ip,
-                    severity=severity,
-                    incident=incident_dict,
-                    policy_action=policy_action,
-                    firewall_status=firewall_status,
-                )
-
-                if delivered:
-                    incident_manager.mark_alert_sent(incident.incident_id)
-                    self.publish_event(
-                        "alert.sent",
+                self.dispatch_alert(
+                    incident.incident_id,
+                    severity,
+                    dict(
+                        protected_ip=protected_ip,
+                        severity=severity,
+                        incident=incident_dict,
+                        policy_action=policy_action,
+                        firewall_status=firewall_status,
+                    ),
+                    dict(
                         incident_id=incident.incident_id,
                         source_ip=source_ip,
                         destination_ip=destination_ip,
@@ -1698,7 +1700,8 @@ class AIIDPSApplication:
                         detection_method=getattr(detection, "detection_method", "none"),
                         anomaly_score=getattr(detection, "anomaly_score", None),
                         owner_user_id=owner_user_id,
-                    )
+                    ),
+                )
 
             self.log_event(
                 detection, risk, policy, executed, incident.incident_id, created
@@ -1708,6 +1711,19 @@ class AIIDPSApplication:
 
         except Exception as exc:
             self.record_processing_failure(exc)
+
+    def dispatch_alert(self, incident_id, severity, notify_kwargs, alert_event):
+        """Send the incident e-mail on the alert worker; on success mark the
+        alert as sent and publish ``alert.sent`` (same order as before)."""
+
+        def send():
+            return incident_email_notifier.notify(**notify_kwargs)
+
+        def on_delivered():
+            incident_manager.mark_alert_sent(incident_id)
+            self.publish_event("alert.sent", **alert_event)
+
+        return alert_dispatcher.submit((incident_id, severity), send, on_delivered)
 
     @staticmethod
     def log_event(detection, risk, policy, executed, incident_id, incident_created):

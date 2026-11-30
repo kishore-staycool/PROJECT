@@ -6,23 +6,13 @@ This module sends email notifications for security incidents.
 from __future__ import annotations
 
 import logging
-import os
-import smtplib
-from email.mime.text import MIMEText
-from typing import Any, Dict, Optional
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict
 
 from email_verification import smtp_send, verification_email_configured
 
 logger = logging.getLogger(__name__)
-
-
-def _get_smtp_config():
-    """Read SMTP configuration from environment (same keys as email_verification.py)."""
-    host = os.getenv("IDPS_SMTP_HOST", "").strip()
-    port = int(os.getenv("IDPS_SMTP_PORT", "587"))
-    from_addr = os.getenv("IDPS_SMTP_FROM", "").strip()
-    password = os.getenv("IDPS_SMTP_PASSWORD", "").strip()
-    return host, port, from_addr, password
 
 
 def _format_incident_email(
@@ -60,18 +50,12 @@ This is an automated notification from your CHIPI-IDPS deployment.
 
 
 def _send_email(to_addr: str, subject: str, body: str) -> bool:
-    host, port, from_addr, password = _get_smtp_config()
-    if not all([host, from_addr, password]):
-        logger.error("SMTP not configured; cannot send incident email")
-        return False
-
     try:
         if not smtp_send(to_addr, subject, body):
             logger.error("SMTP not configured; cannot send incident email")
             return False
         logger.info("Incident email sent to %s: %s", to_addr, subject)
         return True
-
     except Exception as exc:
         logger.error("Failed to send incident email to %s: %s", to_addr, exc)
         return False
@@ -113,3 +97,52 @@ class IncidentEmailNotifier:
             protected_ip, severity, incident, policy_action, firewall_status
         )
         return _send_email(to_addr, subject, body)
+
+
+class AsyncAlertDispatcher:
+    """Run incident e-mail delivery off the packet-processing thread.
+
+    SMTP connect + STARTTLS + login + send (10 s timeouts each) used to run
+    inline in process_packet, stalling capture whenever the mail server was
+    slow. Deliveries now run on one background worker, in submission order.
+
+    ``key`` (incident id + severity) guards against duplicate mails: while a
+    delivery for a key is in flight, further submissions for the same key are
+    skipped -- the synchronous code could never send twice because it marked
+    the alert as sent before the next packet was processed. A higher severity
+    is a different key, so escalation mails behave as before.
+    """
+
+    def __init__(self, max_workers: int = 1):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="alert-mail")
+        self._lock = threading.Lock()
+        self._in_flight: set = set()
+
+    def submit(self, key, send: Callable[[], bool], on_delivered: Callable[[], None] | None = None) -> bool:
+        """Queue ``send``; call ``on_delivered`` after it returns True. False if skipped."""
+        with self._lock:
+            if key in self._in_flight:
+                return False
+            self._in_flight.add(key)
+
+        def _run():
+            try:
+                if send() and on_delivered is not None:
+                    on_delivered()
+            except Exception:
+                logger.exception("Incident alert delivery failed for %s", key)
+            finally:
+                with self._lock:
+                    self._in_flight.discard(key)
+
+        try:
+            self._executor.submit(_run)
+        except RuntimeError:  # interpreter shutting down
+            with self._lock:
+                self._in_flight.discard(key)
+            return False
+        return True
+
+    def in_flight(self) -> int:
+        with self._lock:
+            return len(self._in_flight)
