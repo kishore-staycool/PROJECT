@@ -11,7 +11,7 @@ import smtplib
 from email.mime.text import MIMEText
 from typing import Any, Dict, Optional
 
-from email_verification import verification_email_configured
+from email_verification import smtp_send, verification_email_configured
 
 logger = logging.getLogger(__name__)
 
@@ -66,16 +66,9 @@ def _send_email(to_addr: str, subject: str, body: str) -> bool:
         return False
 
     try:
-        msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
-        msg["From"] = from_addr
-        msg["To"] = to_addr
-
-        with smtplib.SMTP(host, port, timeout=10) as server:
-            server.starttls()
-            server.login(from_addr, password)
-            server.send_message(msg)
-
+        if not smtp_send(to_addr, subject, body):
+            logger.error("SMTP not configured; cannot send incident email")
+            return False
         logger.info("Incident email sent to %s: %s", to_addr, subject)
         return True
 
