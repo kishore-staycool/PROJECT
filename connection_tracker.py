@@ -12,6 +12,8 @@ from being misclassified as an attack just because many packets are seen.
 """
 from __future__ import annotations
 
+import heapq
+import itertools
 import threading
 import time
 from dataclasses import dataclass, field
@@ -41,6 +43,15 @@ class ConnectionTracker:
 
         self._lock = threading.RLock()
         self._connections: Dict[FlowKey, Connection] = {}
+        # PERF (pure, output-identical): prune_expired used to scan and, over
+        # the cap, sort every connection on every new flow (~15 ms per packet
+        # in a flood). A lazily-invalidated min-heap of (last_seen, insertion
+        # sequence, key) yields the same victims in the same order: sorted()
+        # is stable, so ties on last_seen fall back to dict insertion order,
+        # which is exactly the per-key insertion sequence kept here.
+        self._seq: Dict[FlowKey, int] = {}
+        self._heap: list = []
+        self._counter = itertools.count()
 
     def _normalize_key(
         self,
@@ -56,36 +67,49 @@ class ConnectionTracker:
         src_ip, src_port, dst_ip, dst_port, proto = key
         return (dst_ip, dst_port, src_ip, src_port, proto)
 
+    def _touch(self, key: FlowKey, conn: Connection) -> None:
+        """Index the connection's current last_seen (called after every change)."""
+        heapq.heappush(self._heap, (conn.last_seen, self._seq[key], key))
+        if len(self._heap) > 4 * len(self._connections) + 64:
+            self._heap = [(c.last_seen, self._seq[k], k) for k, c in self._connections.items()]
+            heapq.heapify(self._heap)
+
+    def _valid_top(self):
+        """Smallest live (last_seen, seq, key) entry, dropping stale ones."""
+        heap = self._heap
+        while heap:
+            last_seen, seq, key = heap[0]
+            conn = self._connections.get(key)
+            if conn is not None and conn.last_seen == last_seen and self._seq.get(key) == seq:
+                return heap[0]
+            heapq.heappop(heap)
+        return None
+
+    def _remove(self, key: FlowKey) -> None:
+        self._connections.pop(key, None)
+        self._seq.pop(key, None)
+
     def prune_expired(self, now: Optional[float] = None) -> None:
         if now is None:
             now = time.time()
 
         with self._lock:
-            if len(self._connections) <= self.max_connections:
-                # Just expire by TTL
-                to_remove = [
-                    k
-                    for k, conn in self._connections.items()
-                    if now - conn.last_seen > self.ttl_seconds
-                ]
-            else:
-                # Expire oldest first if we exceed max
-                sorted_conns = sorted(
-                    self._connections.items(),
-                    key=lambda item: item[1].last_seen,
-                )
-                to_remove = [k for k, _ in sorted_conns[: len(self._connections) - self.max_connections]]
-                # Also remove any clearly expired
-                to_remove.extend(
-                    [
-                        k
-                        for k, conn in self._connections.items()
-                        if now - conn.last_seen > self.ttl_seconds
-                    ]
-                )
-
-            for k in set(to_remove):
-                self._connections.pop(k, None)
+            # Victims, in the original order: the (n - max) oldest by
+            # last_seen when over the cap, plus every connection whose
+            # last_seen is older than the TTL. Both sets are prefixes of the
+            # stable last_seen order, so popping the heap front is exact.
+            excess = max(0, len(self._connections) - self.max_connections)
+            while True:
+                top = self._valid_top()
+                if top is None:
+                    break
+                last_seen, _, key = top
+                if excess > 0 or now - last_seen > self.ttl_seconds:
+                    heapq.heappop(self._heap)
+                    self._remove(key)
+                    excess = max(0, excess - 1)
+                else:
+                    break
 
     def record_packet(
         self,
@@ -116,6 +140,7 @@ class ConnectionTracker:
             conn = self._connections.get(key)
             if conn is not None:
                 conn.last_seen = now
+                self._touch(key, conn)
                 # Heuristic: if src matches initiator, count as out, else in
                 if src_ip == conn.initiator_ip:
                     conn.packets_out += 1
@@ -127,6 +152,7 @@ class ConnectionTracker:
             conn = self._connections.get(rev_key)
             if conn is not None:
                 conn.last_seen = now
+                self._touch(rev_key, conn)
                 if src_ip == conn.initiator_ip:
                     conn.packets_out += 1
                 else:
@@ -144,6 +170,8 @@ class ConnectionTracker:
                 state="NEW",
             )
             self._connections[key] = conn
+            self._seq[key] = next(self._counter)
+            self._touch(key, conn)
 
             # Prune if needed
             self.prune_expired(now)
@@ -198,6 +226,8 @@ class ConnectionTracker:
     def clear(self) -> None:
         with self._lock:
             self._connections.clear()
+            self._seq.clear()
+            self._heap = []
 
 
 # Global singleton used by app.py
