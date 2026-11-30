@@ -851,8 +851,6 @@ def resolve_capture_interface(config, registered_interface_names=None):
     return selected.name
 
 
-_resolve_capture_interface = resolve_capture_interface
-
 
 class RuntimeState(str, Enum):
     STOPPED = "STOPPED"
@@ -900,7 +898,6 @@ class AIIDPSApplication:
         self.last_processing_error_timestamp = None
         self.last_processing_error_type = None
         self.last_processing_error_message = None
-        self.last_packet_for_capture = None
 
         # Decides which users' ACTIVE capture sessions a packet belongs to.
         # Independent of the registered-IP owner lookup so a changed DHCP
@@ -1232,23 +1229,6 @@ class AIIDPSApplication:
             logger.exception("capture.observe.failed")
             return {}
 
-    def record_to_capture_sessions(self, detection):
-        """Backward-compatible wrapper: record the current packet with ``detection``."""
-        packet = self.last_packet_for_capture
-        if packet is None:
-            return {}
-        src_port, dst_port, tcp_flags = self.packet_ports_and_flags(packet)
-        return self.capture_observed_packet(
-            packet,
-            src_ip=getattr(detection, "src_ip", None),
-            dst_ip=getattr(detection, "dst_ip", None),
-            src_port=src_port,
-            dst_port=dst_port,
-            proto=getattr(detection, "protocol", None),
-            tcp_flags=tcp_flags,
-            detection=detection,
-        )
-
     @staticmethod
     def update_capture_rows(capture_ids, **fields):
         for packet_id in (capture_ids or {}).values():
@@ -1461,7 +1441,6 @@ class AIIDPSApplication:
 
     def process_packet(self, packet):
         self.record_packet_received()
-        self.last_packet_for_capture = packet
 
         try:
             from scapy.layers.inet import IP, TCP, UDP
@@ -1833,9 +1812,6 @@ class AIIDPSApplication:
             executed,
         )
 
-    @property
-    def _sniffer(self):
-        return self.sniffer
 
 
 ids_app = AIIDPSApplication()
