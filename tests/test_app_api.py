@@ -126,3 +126,50 @@ def test_health_never_loads_models_in_request(app_module, client, monkeypatch):
     body = client.get("/api/runtime/health").get_json()
     assert body["ai_available"] is True and body["ai_error"] is None
     assert set(body) >= {"state", "packets_received", "anomaly_available", "anomaly_error"}
+
+
+def test_foreign_host_and_cross_origin_writes_rejected(app_module, client):
+    # DNS-rebinding style Host
+    assert client.get("/api/auth/me", headers={"Host": "evil.example:5050"}).status_code == 421
+    assert client.get("/", headers={"Host": "127.0.0.1:5050"}).status_code == 200
+    # cross-origin state-changing request
+    resp = client.post("/api/auth/logout", headers={"Origin": "http://localhost:8080"})
+    assert resp.status_code == 403
+    resp = client.post("/api/auth/logout", headers={"Origin": "null"})
+    assert resp.status_code == 403
+    # same-origin (what the dashboard sends) and no-Origin clients still work
+    assert client.post("/api/auth/logout", headers={"Origin": "http://localhost"}).status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+
+
+def test_login_lockout_after_repeated_failures(app_module, client):
+    email, password = _verified_user(app_module)
+    app_module.login_failures.reset(("127.0.0.1", email))
+    for _ in range(10):
+        assert client.post("/api/auth/login", json={"email": email, "password": "wrong-Passw0rd!"}).status_code == 403
+    resp = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert resp.status_code == 429  # locked even with the right password
+    app_module.login_failures.reset(("127.0.0.1", email))
+    assert client.post("/api/auth/login", json={"email": email, "password": password}).status_code == 200
+
+
+def test_verification_mail_rate_limit(app_module, client, monkeypatch):
+    sent = []
+    monkeypatch.setattr(app_module, "send_verification_email", lambda e, t: sent.append(e) or True)
+    app_module.verification_mail_limiter.reset(("mail", "127.0.0.1"))
+    codes = [client.post("/api/auth/register", json={"email": f"rl{i}x{next(_counter)}@example.com",
+                                                     "password": "Str0ng-Passw0rd!"}).status_code
+             for i in range(6)]
+    assert codes == [201] * 5 + [429]
+    assert len(sent) == 5
+    app_module.verification_mail_limiter.reset(("mail", "127.0.0.1"))
+
+
+def test_unknown_email_still_pays_hash_cost(app_module, monkeypatch):
+    import auth_service
+
+    calls = []
+    real = auth_service.check_password_hash
+    monkeypatch.setattr(auth_service, "check_password_hash", lambda h, p: calls.append(1) or real(h, p))
+    assert app_module.auth_store.authenticate("nobody-here@example.com", "x") is None
+    assert calls == [1]

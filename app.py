@@ -162,6 +162,84 @@ def handle_unexpected_error(exc):
     return jsonify(error="internal server error"), 500
 
 
+# --- Local-only request guard (DNS rebinding / cross-site requests) ---------
+# The dashboard binds to 127.0.0.1. Browsers treat every localhost port as
+# "same-site", so the Lax session cookie alone does not stop another local
+# web page from sending state-changing requests, and DNS rebinding lets a
+# remote page reach 127.0.0.1 under a foreign Host name.
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _hostname(netloc: str) -> str:
+    netloc = (netloc or "").strip().lower()
+    if netloc.startswith("["):
+        return netloc[1:netloc.find("]")] if "]" in netloc else netloc
+    return netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
+
+
+def _allowed_hosts() -> set[str]:
+    extra = {h.strip().lower() for h in os.getenv("IDPS_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    return _LOOPBACK_HOSTS | extra
+
+
+@app.before_request
+def enforce_local_requests():
+    if _hostname(request.host) not in _allowed_hosts():
+        return jsonify(error="host not allowed"), 421
+    if request.method not in _SAFE_METHODS:
+        origin = request.headers.get("Origin")
+        if origin is not None:
+            origin_netloc = origin.split("://", 1)[-1].split("/", 1)[0].lower()
+            if origin == "null" or origin_netloc != request.host.lower():
+                return jsonify(error="cross-origin request rejected"), 403
+    return None
+
+
+# --- Brute-force / mail-bombing limits for the auth endpoints ---------------
+class SlidingWindowLimiter:
+    """In-memory per-key event counter over a sliding time window."""
+
+    def __init__(self, limit: int, window_seconds: float, max_keys: int = 10_000):
+        self.limit = limit
+        self.window = window_seconds
+        self.max_keys = max_keys
+        self._events: dict = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key, now):
+        events = [t for t in self._events.get(key, ()) if now - t < self.window]
+        if events:
+            self._events[key] = events
+        else:
+            self._events.pop(key, None)
+        return events
+
+    def blocked(self, key) -> bool:
+        with self._lock:
+            return len(self._recent(key, time.monotonic())) >= self.limit
+
+    def record(self, key) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._events) >= self.max_keys and key not in self._events:
+                self._events.pop(next(iter(self._events)))
+            self._recent(key, now)
+            self._events.setdefault(key, []).append(now)
+
+    def reset(self, key) -> None:
+        with self._lock:
+            self._events.pop(key, None)
+
+
+login_failures = SlidingWindowLimiter(limit=10, window_seconds=300)
+verification_mail_limiter = SlidingWindowLimiter(limit=5, window_seconds=600)
+
+
+def _too_many(message: str):
+    return jsonify(error=message), 429
+
+
 def json_body(payload) -> dict:
     if request.get_json(silent=True):
         return payload if isinstance(payload, dict) else {}
@@ -211,6 +289,9 @@ def require_auth(view):
 @app.post("/api/auth/register")
 def api_register():
     payload = json_body(request.get_json(silent=True))
+    client_key = ("mail", request.remote_addr)
+    if verification_mail_limiter.blocked(client_key):
+        return _too_many("Too many verification e-mails requested. Please wait a few minutes and try again.")
     if not verification_email_configured():
         app.logger.error("Registration attempted but SMTP is not configured.")
         return jsonify(
@@ -226,6 +307,7 @@ def api_register():
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
+    verification_mail_limiter.record(client_key)
     delivered = send_verification_email(email, verification_token)
     if not delivered:
         auth_store.delete_unverified_user(user_id)
@@ -254,6 +336,9 @@ def api_resend_verification():
             error="Email verification is not available right now. Please try again later."
         ), 503
 
+    client_key = ("mail", request.remote_addr)
+    if verification_mail_limiter.blocked(client_key):
+        return _too_many("Too many verification e-mails requested. Please wait a few minutes and try again.")
     try:
         result = auth_store.resend_verification(email)
     except ValueError as exc:
@@ -261,6 +346,7 @@ def api_resend_verification():
 
     if result is not None:
         user_id, verification_token = result
+        verification_mail_limiter.record(client_key)
         delivered = send_resend_verification_email(email, verification_token)
         if not delivered:
             app.logger.error("Resend verification email delivery failed for user_id=%s", user_id)
@@ -291,6 +377,9 @@ def api_verify_email():
 @app.post("/api/auth/login")
 def api_login():
     payload = json_body(request.get_json(silent=True))
+    failure_key = (request.remote_addr, str(payload.get("email", "")).strip().lower())
+    if login_failures.blocked(failure_key):
+        return _too_many("Too many failed sign-in attempts. Please wait a few minutes and try again.")
     try:
         token = auth_store.authenticate(
             payload.get("email", ""), payload.get("password", "")
@@ -298,7 +387,9 @@ def api_login():
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     if token is None:
+        login_failures.record(failure_key)
         return jsonify(error="invalid credentials or email not verified"), 403
+    login_failures.reset(failure_key)
     session.clear()
     session["session_token"] = token
     return jsonify(authenticated=True)

@@ -51,6 +51,16 @@ def validate_password(password: str) -> None:
         raise ValueError("password must contain a special character")
 
 
+_DUMMY_HASH: str | None = None
+
+
+def _dummy_password_hash() -> str:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = generate_password_hash(secrets.token_urlsafe(16))
+    return _DUMMY_HASH
+
+
 def _token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -265,7 +275,12 @@ class AuthStore:
         now = time.time()
         with self._connect() as db:
             row = db.execute("SELECT * FROM users WHERE email=? AND status='ACTIVE'", (email,)).fetchone()
-            if row is None or not check_password_hash(row["password_hash"], password):
+            if row is None:
+                # Same hashing cost as a real account, so response time does
+                # not reveal whether the e-mail is registered.
+                check_password_hash(_dummy_password_hash(), str(password))
+                return None
+            if not check_password_hash(row["password_hash"], password):
                 return None
             if not row["email_verified"]:
                 return None
