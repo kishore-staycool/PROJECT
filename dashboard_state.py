@@ -78,10 +78,25 @@ def _matches_protected(record: dict[str, Any], protected_ips: set[str] | None) -
     )
 
 
+def _as_ip_set(protected_ips) -> set[str] | None:
+    # Callers pass lists; membership tests against a set are O(1).
+    if protected_ips is None or isinstance(protected_ips, (set, frozenset)):
+        return protected_ips
+    return set(protected_ips)
+
+
+def _newest_first(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items.sort(key=lambda row: float(row.get("timestamp") or 0.0), reverse=True)
+    return items
+
+
 def _copy_filtered(items: Iterable[dict[str, Any]], protected_ips: set[str] | None, limit: int) -> list[dict[str, Any]]:
-    output = [dict(item) for item in items if _matches_protected(item, protected_ips)]
-    output.sort(key=lambda row: float(row.get("timestamp") or 0.0), reverse=True)
-    return output[: max(1, min(int(limit), 2000))]
+    # Filter and sort references, then copy only the rows actually returned
+    # (previously every matching record -- up to 2000 -- was copied under the
+    # global lock before slicing). Stable sort => identical output order.
+    protected_ips = _as_ip_set(protected_ips)
+    matched = _newest_first([item for item in items if _matches_protected(item, protected_ips)])
+    return [dict(item) for item in matched[: max(1, min(int(limit), 2000))]]
 
 
 def record_live_traffic(data: dict[str, Any]) -> dict[str, Any]:
@@ -297,19 +312,37 @@ def get_reconnaissance_events(protected_ips: set[str] | None = None, limit: int 
 
 
 def get_dashboard_snapshot(protected_ips: set[str] | None = None) -> dict[str, Any]:
+    protected_ips = _as_ip_set(protected_ips)
     with _LOCK:
-        traffic = [dict(x) for x in _live_traffic if _matches_protected(x, protected_ips)]
-        detections = [dict(x) for x in _detections if _matches_protected(x, protected_ips)]
+        # Traffic and detections are only counted, so they are not copied
+        # (previously ~3000 dicts were copied per poll just to be counted).
+        total = 0
+        normal_count = 0
+        recon_packets = 0
+        for x in _live_traffic:
+            if _matches_protected(x, protected_ips):
+                total += 1
+                classification = _classification_of(x)
+                # NORMAL means classified NORMAL; reconnaissance and attack traffic are never counted as normal.
+                if classification == "NORMAL":
+                    normal_count += 1
+                elif classification == "RECONNAISSANCE":
+                    recon_packets += 1
+        detection_records = 0
+        attack_count = 0
+        for x in _detections:
+            if _matches_protected(x, protected_ips):
+                detection_records += 1
+                if x.get("is_attack"):
+                    attack_count += 1
         incidents = [dict(x) for x in _incidents if _matches_protected(x, protected_ips)]
         blocks = [dict(x) for x in _firewall_blocks if _matches_protected(x, protected_ips)]
-        recon_events = [dict(x) for x in _reconnaissance.values() if _matches_protected(x, protected_ips)]
+        # Reconnaissance records are mutated in place by record_reconnaissance(),
+        # so the 50 returned rows are copied while still holding the lock.
+        recon_matched = _newest_first([x for x in _reconnaissance.values() if _matches_protected(x, protected_ips)])
+        recon_total = len(recon_matched)
+        recon_events = [dict(x) for x in recon_matched[:50]]
 
-    recon_events.sort(key=lambda row: float(row.get("timestamp") or 0.0), reverse=True)
-    attack_count = sum(1 for x in detections if x.get("is_attack"))
-    # NORMAL means classified NORMAL; reconnaissance and attack traffic are never counted as normal.
-    normal_count = sum(1 for x in traffic if _classification_of(x) == "NORMAL")
-    recon_packets = sum(1 for x in traffic if _classification_of(x) == "RECONNAISSANCE")
-    total = len(traffic)
     normal_pct = round((normal_count / total) * 100, 2) if total else 0.0
 
     return {
@@ -319,10 +352,10 @@ def get_dashboard_snapshot(protected_ips: set[str] | None = None) -> dict[str, A
         "active_incidents": incidents,
         "active_blocks": blocks,
         "traffic_records": total,
-        "detection_records": len(detections),
-        "total_reconnaissance": len(recon_events),
+        "detection_records": detection_records,
+        "total_reconnaissance": recon_total,
         "reconnaissance_packets": recon_packets,
-        "reconnaissance_events": recon_events[:50],
+        "reconnaissance_events": recon_events,
     }
 
 
