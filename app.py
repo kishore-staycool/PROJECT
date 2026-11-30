@@ -92,6 +92,39 @@ def _dashboard_severity(detect_severity: str) -> str:
     so scan/attack rows stop landing in UNCLASSIFIED."""
     return _SEVERITY_TO_RISK_LEVEL.get(str(detect_severity), "LOW")
 
+MODELS_LOADING_MESSAGE = "AI models loading"
+_model_warmup_lock = threading.Lock()
+_model_warmup_thread: threading.Thread | None = None
+_model_warmup_done = threading.Event()
+
+
+def models_ready() -> bool:
+    """True once the background warm-up has finished loading detect.py's models."""
+    return _model_warmup_done.is_set()
+
+
+def warm_up_models_async() -> threading.Thread:
+    """Load detect.py's AI + anomaly models once, on a background thread.
+
+    detect.ai_status() loads both models on first call; doing that here keeps
+    the (multi-second) TensorFlow import off HTTP request threads.
+    """
+    global _model_warmup_thread
+    with _model_warmup_lock:
+        if _model_warmup_thread is None:
+            def _run():
+                try:
+                    detect.ai_status()
+                except Exception:
+                    logger.exception("AI model warm-up failed")
+                finally:
+                    _model_warmup_done.set()
+
+            _model_warmup_thread = threading.Thread(target=_run, name="model-warmup", daemon=True)
+            _model_warmup_thread.start()
+        return _model_warmup_thread
+
+
 auth_store = AuthStore(os.getenv("IDPS_AUTH_DB", "data/idps.db"))
 incident_email_notifier = IncidentEmailNotifier(auth_store)
 
@@ -805,18 +838,30 @@ class AIIDPSApplication:
                     "last_processing_error_type": self.last_processing_error_type,
                     "last_processing_error_message": self.last_processing_error_message,
                 }
-            try:
-                ai_state = detect.ai_status()
-                metrics["ai_available"] = ai_state.get("ai_available", False)
-                metrics["ai_error"] = ai_state.get("ai_error")
-                metrics["anomaly_available"] = ai_state.get("anomaly_available", False)
-                metrics["anomaly_error"] = ai_state.get("anomaly_error")
-            except Exception:
-                logger.exception("Failed to read AI model status")
-                metrics["ai_available"] = False
-                metrics["ai_error"] = "status check failed"
 
+        # Read AI status OUTSIDE state_lock and never load models in the request:
+        # detect.ai_status() lazily imports TensorFlow + loads the model on a cold
+        # process (19-30+ s measured), which used to block this request and every
+        # start()/stop()/running caller waiting on state_lock.
+        if not models_ready():
+            warm_up_models_async()
+            metrics["ai_available"] = False
+            metrics["ai_error"] = MODELS_LOADING_MESSAGE
+            metrics["anomaly_available"] = False
+            metrics["anomaly_error"] = MODELS_LOADING_MESSAGE
             return metrics
+        try:
+            ai_state = detect.ai_status()
+            metrics["ai_available"] = ai_state.get("ai_available", False)
+            metrics["ai_error"] = ai_state.get("ai_error")
+            metrics["anomaly_available"] = ai_state.get("anomaly_available", False)
+            metrics["anomaly_error"] = ai_state.get("anomaly_error")
+        except Exception:
+            logger.exception("Failed to read AI model status")
+            metrics["ai_available"] = False
+            metrics["ai_error"] = "status check failed"
+
+        return metrics
 
     def record_packet_received(self):
         with self.metrics_lock:
@@ -1721,6 +1766,7 @@ def main():
     is_reloader_child = os.environ.get("WERKZEUG_RUN_MAIN") == "true"
     should_start_ids = is_reloader_child or not debug_mode
 
+    warm_up_models_async()
     if should_start_ids:
         ids_app.start()
 

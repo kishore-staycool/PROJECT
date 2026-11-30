@@ -92,3 +92,37 @@ def test_auth_user_uses_module_store(app_module, monkeypatch):
 def test_unauthenticated_api_returns_401(client):
     for path in ("/api/auth/me", "/api/runtime/health", "/api/incidents", "/api/settings"):
         assert client.get(path).status_code == 401
+
+
+def test_health_never_loads_models_in_request(app_module, client, monkeypatch):
+    """B1: a cold /api/runtime/health returns immediately with a 'loading' status."""
+    import threading
+    import detect
+
+    release = threading.Event()
+    calls = []
+
+    def slow_ai_status():
+        calls.append(1)
+        release.wait(10)
+        return {"ai_available": True, "ai_error": None, "anomaly_available": True, "anomaly_error": None}
+
+    monkeypatch.setattr(detect, "ai_status", slow_ai_status)
+    monkeypatch.setattr(app_module, "_model_warmup_thread", None)
+    monkeypatch.setattr(app_module, "_model_warmup_done", threading.Event())
+
+    email, password = _verified_user(app_module)
+    _login(client, email, password)
+    resp = client.get("/api/runtime/health")
+    body = resp.get_json()
+    assert resp.status_code == 200
+    assert body["ai_available"] is False and body["ai_error"] == app_module.MODELS_LOADING_MESSAGE
+    # state_lock is free while the models load
+    assert app_module.ids_app.state_lock.acquire(timeout=1)
+    app_module.ids_app.state_lock.release()
+
+    release.set()
+    app_module._model_warmup_thread.join(5)
+    body = client.get("/api/runtime/health").get_json()
+    assert body["ai_available"] is True and body["ai_error"] is None
+    assert set(body) >= {"state", "packets_received", "anomaly_available", "anomaly_error"}
