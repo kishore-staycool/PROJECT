@@ -241,3 +241,67 @@ def test_incident_lifecycle_and_firewall_page(server):
 
         assert console_errors == [], console_errors
         browser.close()
+
+
+def test_risk_chart_markers_and_permanent_block(server):
+    """Task 3: risk time-series renders, range switch, block marker, PERMANENT block times."""
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        console_errors = []
+        page.on("pageerror", lambda exc: console_errors.append(str(exc)))
+        _ensure_user_and_endpoint(page, server)
+        expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)
+
+        # two floods 5 (simulated) minutes apart: the second one is a repeat offence
+        assert page.request.post(server + "/__test__/scenario?name=dos-repeat").status == 200
+        page.wait_for_function(
+            "async () => { const r = await fetch('/__test__/outbox'); const j = await r.json();"
+            " return (j.replayed || []).some(x => x.name === 'dos-repeat'); }", timeout=240000, polling=2000)
+
+        # Risk view: chart drawn, block marker present, accessible summary filled
+        page.click("button.nav-btn[data-view=risk-score]")
+        page.wait_for_function("() => APP.ts && RC.chart && RC.chart.data.datasets[0].data.length === 90",
+                               timeout=30000)
+        page.wait_for_function(
+            "() => RC.chart.data.datasets[2].data.some(d => d.m.kind === 'block')", timeout=30000)
+        expect(page.locator("#rc-overlay")).to_be_hidden()
+        expect(page.locator("#rc-stats")).to_contain_text("block")
+        expect(page.locator("#rc-summary")).to_contain_text("firewall block")
+        expect(page.locator("#rc-legend")).to_contain_text("CRITICAL")
+        # range switch
+        page.click("#rc-ranges button[data-range='1h']")
+        expect(page.locator("#rc-ranges button[data-range='1h']")).to_have_attribute("aria-pressed", "true")
+        page.wait_for_function("() => APP.ts && APP.ts.range === '1h' && RC.chart.data.datasets[0].data.length === 60",
+                               timeout=30000)
+        page.click("#rc2-modes button[data-mode='severity']")
+        expect(page.locator("#rc2-sub")).to_contain_text("severity")
+        # click a bucket with data -> incidents filtered to that window
+        page.evaluate("""() => { const ts = APP.ts; const i = ts.max.findIndex(v => v !== null);
+            filterIncidentsWindow(ts.t0 + i * ts.step, ts.t0 + (i + 1) * ts.step); }""")
+        expect(page.locator("#inc-since-chip")).to_be_visible()
+
+        # Firewall page: mode source, block times, PERMANENT tag
+        page.click("button.nav-btn[data-view=firewall]")
+        expect(page.locator("#fw-banner")).to_contain_text("Source:")
+        row = page.locator("#fw-active tr", has_text="192.168.56.101")
+        expect(row).to_contain_text("PERMANENT", timeout=30000)
+        expect(page.locator("#fw-active thead")).to_contain_text("Blocked at")
+        expect(page.locator("#fw-active thead")).to_contain_text("Expires at")
+        expect(row).to_contain_text("Repeat offender")
+        page.click("#fw-active button[data-sort]")  # sortable by remaining time
+        expect(page.locator("#fw-active th[aria-sort]")).to_have_attribute("aria-sort", "descending")
+
+        # drawer timeline: detected -> policy -> blocked -> expires
+        page.click("button.nav-btn[data-view=incidents]")
+        page.select_option("#inc-status", "all")
+        drow = page.locator("#inc-tbody tr", has_text="DoS").first
+        expect(drow).to_contain_text("PERMANENT", timeout=30000)
+        drow.click()
+        expect(page.locator("#drawer-body")).to_contain_text("③ Blocked")
+        expect(page.locator("#drawer-body")).to_contain_text("Never (permanent")
+
+        assert console_errors == [], console_errors
+        browser.close()
