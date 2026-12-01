@@ -78,9 +78,9 @@ def create_capture_session_blueprint(require_auth, context_provider=None):
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 409
-        except Exception as exc:  # stop_session is not expected to raise
+        except Exception:  # stop_session is not expected to raise
             logger.exception("capture.session.stop_failed session_id=%s", session_id)
-            return jsonify({"error": f"stop failed: {type(exc).__name__}: {exc}"}), 500
+            return jsonify({"error": "stop failed (see the CHIPI log)"}), 500
 
         if session is None:
             return jsonify({"error": "no active capture session"}), 404

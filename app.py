@@ -14,6 +14,7 @@ import ipaddress
 import logging
 import logging.handlers
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -61,7 +62,7 @@ def unloaded_dotenv_files() -> list[str]:
 
 from flask import Flask, g, jsonify, render_template, request, session
 
-from auth_service import AuthStore, validate_email
+from auth_service import EMAIL_TAKEN, AuthStore, validate_email
 from email_verification import (
     send_resend_verification_email,
     send_verification_email,
@@ -354,6 +355,7 @@ def api_register():
             error="Email verification is not available right now. Please try again later."
         ), 503
 
+    generic = dict(message="Verification code sent to your email address.")
     try:
         email = validate_email(payload.get("email"))
         user_id, verification_token = auth_store.register_user(
@@ -361,6 +363,12 @@ def api_register():
             payload.get("password"),
         )
     except (TypeError, ValueError) as exc:
+        if str(exc) == EMAIL_TAKEN:
+            # Same answer as a new registration (S14): the response must not reveal
+            # that the address has an account. No e-mail is sent for it.
+            verification_mail_limiter.record(client_key)
+            app.logger.info("Registration attempt for an existing account; generic response returned")
+            return jsonify(email=email, **generic), 201
         return jsonify(error=str(exc)), 400
 
     verification_mail_limiter.record(client_key)
@@ -372,11 +380,7 @@ def api_register():
             error="Failed to send the verification email. Please try registering again."
         ), 502
 
-    return jsonify(
-        user_id=user_id,
-        email=email,
-        message="Verification code sent to your email address.",
-    ), 201
+    return jsonify(email=email, **generic), 201
 
 
 @app.post("/api/auth/resend-verification")
@@ -397,8 +401,10 @@ def api_resend_verification():
         return _too_many("Too many verification e-mails requested. Please wait a few minutes and try again.")
     try:
         result = auth_store.resend_verification(email)
-    except ValueError as exc:
-        return jsonify(error=str(exc)), 429
+    except ValueError:
+        # cooldown: answered like every other case so it does not reveal that an
+        # unverified account exists for this address (S14)
+        result = None
 
     if result is not None:
         user_id, verification_token = result
@@ -423,8 +429,10 @@ def api_verify_email():
         return jsonify(error="verification token required"), 400
     try:
         success = auth_store.verify_email(token)
-    except Exception:
-        success = False
+    except sqlite3.Error:
+        # a database problem is not a bad token (P29): say so, so the user retries
+        app.logger.exception("Database error during e-mail verification")
+        return jsonify(error="Verification is temporarily unavailable. Please try again shortly."), 503
     if not success:
         return jsonify(error="invalid or expired verification token"), 400
     return jsonify(verified=True)
@@ -483,9 +491,9 @@ def dashboard():
             active_blocks=[],
             active_incidents=[],
         )
-    except Exception as exc:
-        app.logger.error("Failed to render dashboard shell: %s", exc)
-        return f"Dashboard unavailable: {exc}", 503
+    except Exception:
+        app.logger.exception("Failed to render dashboard shell")
+        return "Dashboard unavailable: see the CHIPI log for details.", 503
 
 
 @app.get("/api/snapshot")
@@ -797,9 +805,9 @@ def annotate_endpoints_with_current_addresses(endpoints):
 def api_endpoints_detect():
     try:
         usable = usable_interface_addresses(max_age=0)
-    except Exception as exc:
+    except Exception:
         app.logger.exception("Interface detection failed")
-        return jsonify(error=f"Interface detection failed: {exc}"), 503
+        return jsonify(error="Interface detection failed (see the CHIPI log)"), 503
 
     recommended_ip = usable[0]["ipv4"] if len(usable) == 1 else None
     return jsonify(
@@ -825,10 +833,30 @@ def api_detection_reset():
     """
     try:
         detect.reset_state()
-    except Exception as exc:
+    except Exception:
         app.logger.exception("Failed to reset detection state")
-        return jsonify(error=str(exc)), 500
+        return jsonify(error="detection reset failed (see the CHIPI log)"), 500
     return jsonify(reset=True), 200
+
+
+ENDPOINT_STATUSES = ("ACTIVE", "INACTIVE")
+ASSET_CRITICALITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+ENDPOINT_TEXT_MAX = 128
+
+
+def _endpoint_text(payload: dict, key: str, required: bool = False):
+    """(value, error): an optional, stripped string field of at most ENDPOINT_TEXT_MAX characters."""
+    value = payload.get(key)
+    if value is None:
+        return None, (f"{key} is required" if required else None)
+    if not isinstance(value, str):
+        return None, f"{key} must be a string"
+    value = value.strip()
+    if len(value) > ENDPOINT_TEXT_MAX:
+        return None, f"{key} is too long (at most {ENDPOINT_TEXT_MAX} characters)"
+    if required and not value:
+        return None, f"{key} is required"
+    return value or None, None
 
 
 @app.route("/api/endpoints", methods=["GET", "POST"])
@@ -842,11 +870,17 @@ def api_endpoints():
         )
 
     payload = json_body(request.get_json(silent=True))
-    device_name = str(payload.get("device_name", "")).strip()
-    local_ip = str(payload.get("local_ip", "")).strip()
-
-    if not device_name or not local_ip:
-        return jsonify(error="device_name and local_ip are required"), 400
+    fields = {}
+    for key, required in (("device_name", True), ("local_ip", True), ("interface_name", False),
+                          ("interface_type", False)):
+        fields[key], problem = _endpoint_text(payload, key, required)
+        if problem:
+            return jsonify(error=problem if "required" not in problem
+                           else "device_name and local_ip are required"), 400
+    device_name, local_ip = fields["device_name"], fields["local_ip"]
+    criticality = str(payload.get("criticality") or "MEDIUM").upper()
+    if criticality not in ASSET_CRITICALITIES:
+        return jsonify(error=f"criticality must be one of {', '.join(ASSET_CRITICALITIES)}"), 400
 
     try:
         local_ip = str(ipaddress.ip_address(local_ip))
@@ -866,18 +900,20 @@ def api_endpoints():
             g.current_user["user_id"],
             device_name,
             local_ip,
-            payload.get("interface_name"),
-            payload.get("interface_type"),
+            fields["interface_name"],
+            fields["interface_type"],
         )
-    except Exception as exc:
-        app.logger.exception("Failed to register endpoint")
+    except ValueError as exc:
         return jsonify(error=str(exc)), 400
+    except Exception:
+        app.logger.exception("Failed to register endpoint")
+        return jsonify(error="endpoint could not be registered (see the CHIPI log)"), 400
 
     try:
         asset_inventory.upsert(
             local_ip,
             name=device_name,
-            criticality=payload.get("criticality", "MEDIUM"),
+            criticality=criticality,
             status="PROTECTED",
         )
     except Exception:
@@ -909,15 +945,20 @@ def api_endpoint_detail(endpoint_id: int):
         return jsonify(deleted=True)
 
     payload = json_body(request.get_json(silent=True))
-    interface_name = payload.get("interface_name")
-    interface_type = payload.get("interface_type")
-    device_name = payload.get("device_name")
-    status = payload.get("status")
+    values = {}
+    for key in ("interface_name", "interface_type", "device_name", "status"):
+        values[key], problem = _endpoint_text(payload, key)
+        if problem:
+            return jsonify(error=problem), 400
+    interface_name, interface_type = values["interface_name"], values["interface_type"]
+    device_name, status = values["device_name"], values["status"]
 
-    if device_name is not None:
-        device_name = str(device_name).strip()
-        if not device_name:
-            return jsonify(error="device_name cannot be empty"), 400
+    if "device_name" in payload and not device_name:
+        return jsonify(error="device_name cannot be empty"), 400
+    if status is not None:
+        status = status.upper()
+        if status not in ENDPOINT_STATUSES:
+            return jsonify(error=f"status must be one of {', '.join(ENDPOINT_STATUSES)}"), 400
 
     updated = auth_store.update_endpoint(
         user_id,

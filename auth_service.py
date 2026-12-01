@@ -21,6 +21,10 @@ EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 MIN_PASSWORD_LENGTH = 8
 TOKEN_TTL_SECONDS = 3600
 SESSION_TTL_SECONDS = 12 * 3600
+# register_user() raises ValueError(EMAIL_TAKEN); app.py answers it exactly like a
+# successful registration so the response cannot be used to enumerate accounts (S14).
+EMAIL_TAKEN = "email already registered"
+
 DEFAULT_NOTIFICATION_PREFERENCES = {
     "critical_enabled": True,
     "high_enabled": True,
@@ -212,7 +216,7 @@ class AuthStore:
                 )
                 return user_id, raw_token
         except sqlite3.IntegrityError as exc:
-            raise ValueError("email already registered") from exc
+            raise ValueError(EMAIL_TAKEN) from exc
 
     def verify_email(self, token: str) -> bool:
         return self._consume_token(token, "VERIFY_EMAIL", "UPDATE users SET email_verified=1 WHERE id=?")

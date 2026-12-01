@@ -156,9 +156,10 @@ def _login(page, server):
 
 def _ensure_user_and_endpoint(page, server):
     """Works whether or not the first test already ran in this module."""
+    before = _outbox(server).get("last_token")
     resp = page.request.post(server + "/api/auth/register", data={"email": EMAIL, "password": PASSWORD})
-    if resp.status == 201:
-        token = _outbox(server)["last_token"]
+    token = _outbox(server).get("last_token")
+    if resp.status == 201 and token != before:  # a new account (existing ones get the same 201, no mail)
         assert page.request.post(server + "/api/auth/verify-email", data={"token": token}).status == 200
     _login(page, server)
     fake = page.request.get(server + "/__test__/fake-endpoint").json()
