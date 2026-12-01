@@ -6,6 +6,7 @@
 * Forces test values for every IDPS_* path / SMTP variable (these win over
   .env because python-dotenv never overrides variables that already exist).
 * Pins IDPS_FIREWALL_MODE=dry_run so no test can create a firewall rule.
+* Makes sniffer.PacketSniffer.start a no-op so no test can open a real interface.
 * Replaces smtplib.SMTP with a stub that refuses to connect: no test can send
   real e-mail.
 * Keeps pytest's tmp_path inside the repository (tests/.tmp/pytest).
@@ -18,6 +19,8 @@ import shutil
 import smtplib
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 TMP = REPO / "tests" / ".tmp"
@@ -57,3 +60,14 @@ def pytest_configure(config):
     os.chdir(WORK)
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_capture_packets():
+    """No test may open a real network interface, whatever it registers."""
+    import sniffer
+
+    original = sniffer.PacketSniffer.start
+    sniffer.PacketSniffer.start = lambda self, callback: False
+    yield
+    sniffer.PacketSniffer.start = original
