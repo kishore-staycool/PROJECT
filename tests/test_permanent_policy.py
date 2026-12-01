@@ -164,7 +164,6 @@ def app_env(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "firewall_manager", fw)
     monkeypatch.setattr(app, "incident_manager", incidents)
     monkeypatch.setattr(app.ids_app, "dispatch_alert", lambda *a, **k: None)
-    monkeypatch.setattr(app.ids_app, "_ddos_targets", {})
     monkeypatch.setattr(app.ids_app, "_flood_sources", {})
     yield SimpleNamespace(app=app, fw=fw, incidents=incidents)
     fw.shutdown(timeout=1)

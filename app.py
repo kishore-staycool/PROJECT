@@ -1281,7 +1281,6 @@ class AIIDPSApplication:
         self.detections_produced = 0
         self.incidents_created = 0
         self.incidents_updated = 0
-        self._ddos_targets: dict = {}
         self._flood_sources: dict = {}
 
         self.last_packet_timestamp = None
@@ -2314,22 +2313,19 @@ class AIIDPSApplication:
                 self._flood_sources.pop(next(iter(self._flood_sources)))
 
     def multi_source_flood(self, detection) -> bool:
-        """A DDoS, or >= 3 different flooding sources, hit this target recently.
+        """>= 3 different sources were blocked for flooding this target recently.
 
         Per-source PERMANENT blocks are refused then: flood sources are
-        easily spoofed and would permanently block innocent hosts.
+        easily spoofed and would permanently block innocent hosts. (A DDoS
+        verdict alone is not used: during a single-source flood, ordinary
+        traffic from other hosts can briefly make the target look like a
+        DDoS victim, which must not shield the real attacker.)
         """
         target = getattr(detection, "dst_ip", None)
         if not target:
             return False
         now = time.time()
         with self.metrics_lock:
-            if getattr(detection, "attack_type", None) == "DDoS":
-                self._ddos_targets[target] = now
-                if len(self._ddos_targets) > 1024:
-                    self._ddos_targets.pop(next(iter(self._ddos_targets)))
-            if now - self._ddos_targets.get(target, 0.0) < self.MULTI_SOURCE_WINDOW_SECONDS:
-                return True
             recent = [t for t in self._flood_sources.get(target, {}).values()
                       if now - t < self.MULTI_SOURCE_WINDOW_SECONDS]
             return len(recent) >= self.MULTI_SOURCE_MIN_SOURCES

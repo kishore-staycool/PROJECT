@@ -53,7 +53,6 @@ def run_scenario(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "incident_manager", incidents)
     monkeypatch.setattr(app.ids_app, "endpoint_registry", _Registry())
     monkeypatch.setattr(app.ids_app, "capture_observed_packet", lambda *a, **k: [])
-    monkeypatch.setattr(app.ids_app, "_ddos_targets", {})
     monkeypatch.setattr(app.ids_app, "_flood_sources", {})
     monkeypatch.setattr(app, "get_local_ips_cached", lambda *a, **k: {sc.PROTECTED, "127.0.0.1"})
     monkeypatch.setattr(app.ids_app, "dispatch_alert", lambda *a, **k: None)
