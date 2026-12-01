@@ -439,3 +439,45 @@ def test_risk_series_visible_to_either_protected_side():
         assert ds.get_risk_timeseries("15m", protected_ips={"10.6.6.6"}, now=now)["markers"] == []
     finally:
         ds.clear_dashboard_state()
+
+
+# --- task 3 "not fixed": CHIPI rules missing from firewall.db are discovered ------
+def test_orphan_chipi_rules_are_adopted_and_unblockable(tmp_path):
+    from firewall import FirewallManager
+    from tests.test_firewall import FakeNetsh, _wait
+
+    class Runner(FakeNetsh):
+        def __call__(self, args):
+            if args[3] == "show" and "name=all" in args:
+                self.calls.append(list(args))
+                listing = "".join(f"Regelname:   {n}\nRemoteIP:  {ip}/32\n\n" for n, ip in self.rules.items())
+                return True, "Regelname:   Some other rule\n\n" + listing, ""
+            return super().__call__(args)
+
+    netsh = Runner()
+    netsh.rules = {"CHIPI_BLOCK_203.0.113.50": "203.0.113.50", "CHIPI_BLOCK_10.0.0.1": "10.0.0.1"}
+    fw = FirewallManager(mode="enforce", db_path=str(tmp_path / "fresh.db"), runner=netsh,
+                         local_ips=lambda: {"10.0.0.1"}, system_ips=lambda: set(), is_elevated=lambda: True,
+                         sweep_interval=0.05, adopt_orphans=True)
+    fw.start(discover=False)
+    try:
+        assert _wait(lambda: fw.status_for("203.0.113.50") == "PERMANENT")
+        (block,) = [b for b in fw.list_blocks() if b["active"]]
+        assert block["ip"] == "203.0.113.50" and "not in firewall.db" in block["reason"]
+        assert _wait(lambda: "CHIPI_BLOCK_10.0.0.1" not in netsh.rules)  # local IP: rule removed
+        fw.unblock_ip("203.0.113.50")
+        assert _wait(lambda: "CHIPI_BLOCK_203.0.113.50" not in netsh.rules)
+    finally:
+        fw.shutdown(timeout=2)
+
+
+def test_no_discovery_outside_enforce(tmp_path):
+    from firewall import FirewallManager
+
+    calls = []
+    fw = FirewallManager(mode="dry_run", db_path=str(tmp_path / "d.db"), runner=lambda a: calls.append(a),
+                         local_ips=lambda: set(), system_ips=lambda: set(), is_elevated=lambda: True,
+                         adopt_orphans=True)
+    fw.start(discover=False)
+    fw.shutdown(timeout=2)
+    assert calls == []

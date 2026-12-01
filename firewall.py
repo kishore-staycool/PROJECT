@@ -421,6 +421,7 @@ class FirewallManager:
         clock: Callable[[], float] = time.time,
         queue_size: int = 256,
         sweep_interval: float = 1.0,
+        adopt_orphans: bool = False,
     ):
         self.mode = _normalise_mode(mode if mode is not None else os.getenv("IDPS_FIREWALL_MODE"))
         # Where the mode came from; app.py refines "os-env" into "os-env" vs ".env at <path>".
@@ -456,6 +457,8 @@ class FirewallManager:
         self._system_ips_fn = system_ips or (lambda: discover_system_ips(self._runner))
         self._clock = clock
         self._sweep_interval = float(sweep_interval)
+        # Look for CHIPI_BLOCK_* rules missing from the database at start-up (enforce only).
+        self.adopt_orphans = bool(adopt_orphans)
 
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
@@ -496,6 +499,9 @@ class FirewallManager:
                 self._refresh_system_ips(force=True)
             self._init_db()
             self._reconcile()
+            if self.adopt_orphans and self.mode == MODE_ENFORCE and self._elevated:
+                with contextlib.suppress(queue.Full):
+                    self._queue.put_nowait(("discover", None))  # CHIPI rules missing from the DB
             self._stop.clear()
             self._worker = threading.Thread(target=self._run, name="firewall-worker", daemon=True)
             self._worker.start()
@@ -950,9 +956,51 @@ class FirewallManager:
             return False, f"verification failed: {problem}"
         return True, ""
 
+    _ORPHAN_RE = re.compile(re.escape(RULE_PREFIX) + r"([0-9A-Fa-f:.]+)")
+
+    def _adopt_orphan_rules(self) -> int:
+        """CHIPI_BLOCK_* rules present in Windows Firewall but unknown to the database
+        (e.g. after deleting firewall.db) become visible PERMANENT records, so the
+        operator can see and unblock them; one on a now-protected IP is removed.
+        The rule-name regex works on localised netsh output too."""
+        ok, out, err = self._netsh("show", "rule", "name=all", "dir=in")
+        if not ok:
+            logger.debug("Orphan rule discovery skipped: %s", (err or out or "").strip()[:200])
+            return 0
+        adopted = 0
+        now = self._clock()
+        for raw in dict.fromkeys(self._ORPHAN_RE.findall(out or "")):
+            ip = canonical_ip(raw)
+            if ip is None or rule_name(ip) != f"{RULE_PREFIX}{raw}":
+                continue
+            with self._lock:
+                known = ip in self._active
+            if known:
+                continue
+            protected = self.protected_reason(ip)
+            if protected:
+                self._netsh("delete", "rule", f"name={rule_name(ip)}")
+                logger.warning("Removed orphan rule %s: %s", rule_name(ip), protected)
+                continue
+            with self._lock:
+                record = self._new_record(
+                    ip, "Found in Windows Firewall but not in firewall.db (adopted)", None, None, now,
+                    PERMANENT_EXPIRES, 0.0, FirewallStatus.BLOCKED, "existing rule adopted at start-up")
+                record.permanent = True
+                self._active[ip] = record
+            adopted += 1
+            self._notify(record)
+        if adopted:
+            logger.warning("Adopted %d CHIPI rule(s) that were not in %s; unblock them on the Firewall page "
+                           "if they are not wanted", adopted, self.db_path)
+        return adopted
+
     def _handle(self, kind: str, ip: str | None) -> None:
         if kind == "cleanup":
             self._cleanup_all()
+            return
+        if kind == "discover":
+            self._adopt_orphan_rules()
             return
         with self._lock:
             record = self._active.get(ip) if ip else None
@@ -1203,7 +1251,7 @@ def _default_local_ips() -> set[str]:
     return get_local_ips_cached()
 
 
-firewall_manager = FirewallManager()
+firewall_manager = FirewallManager(adopt_orphans=True)
 
 
 # ---------------------------------------------------------------------------
