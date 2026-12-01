@@ -82,7 +82,37 @@ def get_local_ips() -> set[str]:
         except OSError as exc:
             logger.debug("Routing probe for %s failed: %s", destination[0], exc)
 
+    # P35: the hostname lookup and the routing probes only see the primary
+    # adapter; secondary NICs (VirtualBox/Hyper-V host-only, a second LAN, VPN)
+    # were missing, so their addresses were not treated as this host's own.
+    addresses.update(_all_interface_addresses())
     return addresses
+
+
+def _all_interface_addresses() -> set[str]:
+    """Every unicast address on every adapter (psutil if installed, else Scapy's table)."""
+    found: set[str] = set()
+    try:
+        import psutil  # optional
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            for entries in psutil.net_if_addrs().values():
+                for entry in entries:
+                    if entry.family in (socket.AF_INET, socket.AF_INET6):
+                        found.add(str(entry.address).split("%", 1)[0])
+        except Exception as exc:  # noqa: BLE001 - discovery is best-effort
+            logger.debug("psutil address discovery failed: %s", exc)
+    try:
+        from scapy.config import conf
+
+        items = getattr(getattr(conf, "ifaces", None), "items", lambda: [])()
+        for _key, iface in items:
+            found.update(_iface_addresses(iface))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Scapy address discovery failed: %s", exc)
+    return {a for a in found if _is_ip(a) and a not in {"0.0.0.0", "::"}}
 
 
 def _classify_kind(name: str, description: str | None) -> str | None:

@@ -292,3 +292,32 @@ def test_p26_runtime_config_values(app_module, tmp_path, monkeypatch, caplog):
     assert fw2.mode == "dry_run"  # true never turns enforcement on or changes the mode
     app_module.apply_runtime_config(str(tmp_path / "missing.json"))  # defaults: no change
     assert fw2.mode == "dry_run"
+
+
+# --- P35: secondary adapters' addresses are local addresses -----------------------
+def test_p35_get_local_ips_includes_secondary_adapters(monkeypatch):
+    from types import SimpleNamespace
+
+    import network_identity as ni
+    from scapy.config import conf
+
+    fake = {"primary": SimpleNamespace(ip="192.168.1.20", ips={4: ["192.168.1.20"], 6: []}),
+            "hostonly": SimpleNamespace(ip=None, ips={4: ["192.168.56.1"], 6: ["fe80::1", "fd00::5"]}),
+            "down": SimpleNamespace(ip="0.0.0.0", ips={})}
+    monkeypatch.setattr(conf, "ifaces", SimpleNamespace(items=lambda: list(fake.items())), raising=False)
+    ips = ni.get_local_ips()
+    assert {"192.168.1.20", "192.168.56.1", "fd00::5", "127.0.0.1"} <= ips
+    assert "0.0.0.0" not in ips and "fe80::1" not in ips
+    assert ni.is_local_ip("192.168.56.1", ips)
+
+
+def test_p35_discovery_failure_is_harmless(monkeypatch):
+    import network_identity as ni
+    from scapy.config import conf
+
+    class Broken:
+        def items(self):
+            raise RuntimeError("npcap missing")
+
+    monkeypatch.setattr(conf, "ifaces", Broken(), raising=False)
+    assert "127.0.0.1" in ni.get_local_ips()
