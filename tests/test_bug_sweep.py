@@ -502,3 +502,17 @@ def test_p31_broken_or_missing_hash_list(tmp_path, monkeypatch):
     fake.SCALER_PATH = str(model)
     monkeypatch.setattr(model_integrity, "_hash_file_candidates", lambda: [tmp_path / "missing.json"])
     assert model_integrity.guard_detect_models(fake) and fake.SCALER_PATH.endswith(model_integrity.REFUSED_SUFFIX)
+
+
+
+def test_s8_administrator_is_fixed_once_resolved(tmp_path):
+    from auth_service import AuthStore
+
+    store = AuthStore(str(tmp_path / "adm.db"))
+    store.initialize()
+    uid1, tok1 = store.register_user("early@example.com", "Str0ng-Passw0rd!")
+    uid2, tok2 = store.register_user("setup@example.com", "Str0ng-Passw0rd!")
+    store.verify_email(tok2)
+    assert store.admin_user_id() == uid2  # the first VERIFIED account
+    store.verify_email(tok1)  # an older account verifying later does not take over
+    assert store.first_user_id() == uid1 and store.admin_user_id() == uid2

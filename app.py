@@ -389,7 +389,7 @@ def is_admin(user) -> bool:
     if configured:
         return str(user.get("email", "")).strip().lower() in configured
     try:
-        return int(user.get("user_id")) == auth_store.first_user_id()
+        return int(user.get("user_id")) == auth_store.admin_user_id()
     except (TypeError, ValueError, sqlite3.Error):
         return False
 
@@ -415,15 +415,27 @@ def _first_run_bootstrap_allowed() -> bool:
     return loopback and auth_store.user_count() == 0
 
 
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
 def _register_first_account(payload):
-    try:
-        email = validate_email(payload.get("email"))
-        user_id, token = auth_store.register_user(payload.get("email"), payload.get("password"))
-    except (TypeError, ValueError) as exc:
-        return jsonify(error=str(exc)), 400
-    if auth_store.first_user_id() is not None or not auth_store.verify_email(token):
-        auth_store.delete_unverified_user(user_id)  # someone else was first: normal rules apply
-        return jsonify(error="Email verification is not available right now. Please try again later."), 503
+    unavailable = (jsonify(error="Email verification is not available right now. Please try again later."), 503)
+    with _BOOTSTRAP_LOCK:  # two simultaneous first registrations: only one wins
+        if auth_store.user_count() != 0:
+            return unavailable
+        try:
+            email = validate_email(payload.get("email"))
+            user_id, token = auth_store.register_user(payload.get("email"), payload.get("password"))
+        except (TypeError, ValueError) as exc:
+            return jsonify(error=str(exc)), 400
+        try:
+            verified = auth_store.verify_email(token)
+        except sqlite3.Error:
+            verified = False
+        if not verified:
+            auth_store.delete_unverified_user(user_id)
+            return unavailable
+        auth_store.admin_user_id()  # fix this account as the administrator now
     app.logger.warning("First account %s created without e-mail verification (no mail server configured yet); "
                        "it is the CHIPI administrator", email)
     return jsonify(email=email, verified=True,

@@ -501,6 +501,23 @@ class AuthStore:
         with self._connect() as db:
             return int(db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"])
 
+    def admin_user_id(self) -> int | None:
+        """The default administrator (S8): the first verified account, fixed the first
+        time it is resolved (app_settings "admin_user_id"), so it can never move to an
+        older account that verifies later. Re-resolved only if that account is gone or
+        no longer active and verified."""
+        stored = self.get_setting("admin_user_id")
+        if stored is not None:
+            with self._connect() as db:
+                row = db.execute("SELECT 1 FROM users WHERE id=? AND email_verified=1 AND status='ACTIVE'",
+                                 (int(stored),)).fetchone()
+            if row is not None:
+                return int(stored)
+        first = self.first_user_id()
+        if first is not None:
+            self.set_setting("admin_user_id", str(first))
+        return first
+
     def first_user_id(self) -> int | None:
         """The earliest verified, active account (the default CHIPI administrator, S8)."""
         with self._connect() as db:
