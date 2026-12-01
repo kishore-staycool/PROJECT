@@ -23,6 +23,7 @@ The policy never changes what detect.py or risk_engine.py produce.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import logging
 import os
@@ -241,6 +242,7 @@ class EscalationTracker:
 _tracker = EscalationTracker()
 
 OFFENCE_KINDS = ("DoS", "BruteForce")
+_OFFENCE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS policy_offences (kind TEXT NOT NULL, ip TEXT NOT NULL, ts REAL NOT NULL)"
 
 
 class OffenceLog:
@@ -281,8 +283,7 @@ class OffenceLog:
         try:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as conn:
-                conn.execute("CREATE TABLE IF NOT EXISTS policy_offences (kind TEXT NOT NULL, ip TEXT NOT NULL, "
-                             "ts REAL NOT NULL)")
+                conn.execute(_OFFENCE_TABLE_SQL)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_offences_ts ON policy_offences(ts)")
                 keep = now - 7 * PERMANENT_TIERS["window_seconds"]
                 conn.execute("DELETE FROM policy_offences WHERE ts < ?", (keep,))
@@ -325,13 +326,15 @@ class OffenceLog:
     def _write_loop(self) -> None:
         while True:
             try:
-                item = self._queue.get(timeout=5)
+                item = self._queue.get(timeout=1)
             except queue.Empty:
-                return
+                return  # idle: exit; record() starts a new writer when needed
             try:
+                Path(self._path()).parent.mkdir(parents=True, exist_ok=True)
                 with self._connect() as conn:
+                    conn.execute(_OFFENCE_TABLE_SQL)
                     conn.execute("INSERT INTO policy_offences (kind, ip, ts) VALUES (?,?,?)", item)
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 logger.exception("Failed to persist offence %s", item)
 
     def flush(self, timeout: float = 5.0) -> None:
@@ -352,6 +355,7 @@ class OffenceLog:
 
 
 offence_log = OffenceLog()
+atexit.register(lambda: offence_log.flush(timeout=2))  # queued offences reach the database
 # (kind, ip) -> time of the last block decision, to delimit offences (episodes)
 _last_decision: OrderedDict[tuple[str, str], float] = OrderedDict()
 _last_decision_lock = threading.Lock()
