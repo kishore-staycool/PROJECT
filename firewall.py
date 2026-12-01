@@ -74,6 +74,19 @@ SYSTEM_IPS_REFRESH_SECONDS = 300.0
 RECENT_OUTCOME_SECONDS = 30.0
 # A rule that could not be removed is retried after this (not every sweep).
 REMOVAL_RETRY_SECONDS = 60.0
+# Internal expiry of a PERMANENT block (year 3000). Never shown: the API reports
+# expires_at=None and permanent=True.
+PERMANENT_EXPIRES = 32503680000.0
+
+
+def is_permanent_duration(duration) -> bool:
+    """duration_seconds 0 or the string "permanent" means a permanent block."""
+    if isinstance(duration, str):
+        return duration.strip().lower() == "permanent"
+    try:
+        return float(duration) == 0.0
+    except (TypeError, ValueError):
+        return False
 
 
 class FirewallStatus(str, Enum):
@@ -111,10 +124,16 @@ class BlockRecord:
     retry_at: float = 0.0
     protected_ip: str | None = None
     created_by: str | None = None
+    permanent: bool = False
 
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
         active = self.status in _ACTIVE_STATES
+        if self.permanent:
+            expires, remaining = None, None
+        else:
+            expires = self.expires_at
+            remaining = max(0.0, self.expires_at - now) if active else 0.0
         return {
             "block_id": self.block_id,
             "ip": self.ip,
@@ -122,14 +141,16 @@ class BlockRecord:
             "incident_id": self.incident_id,
             "attack_type": self.attack_type,
             "created_at": self.created_at,
-            "expires_at": self.expires_at,
+            "blocked_at": self.created_at,
+            "expires_at": expires,
+            "permanent": self.permanent,
             "status": self.status.value,
             "mode": self.mode,
             "detail": self.detail,
             "updated_at": self.updated_at,
-            "duration_seconds": self.duration_seconds,
+            "duration_seconds": 0.0 if self.permanent else self.duration_seconds,
             "active": active,
-            "remaining_seconds": max(0.0, self.expires_at - now) if active else 0.0,
+            "remaining_seconds": remaining,
             "rule_name": rule_name(self.ip),
             "protected_ip": self.protected_ip,
             "created_by": self.created_by,
@@ -145,6 +166,10 @@ class BlockResult:
     new: bool = False
     block_id: str | None = None
     mode: str = MODE_DRY_RUN
+    permanent: bool = False
+    blocked_at: float | None = None
+    # An existing block was changed in place (temporary -> permanent).
+    upgraded: bool = False
 
     @property
     def applied(self) -> bool:
@@ -160,6 +185,9 @@ class BlockResult:
             "new": self.new,
             "block_id": self.block_id,
             "mode": self.mode,
+            "permanent": self.permanent,
+            "blocked_at": self.blocked_at,
+            "upgraded": self.upgraded,
         }
 
 
@@ -383,6 +411,7 @@ class FirewallManager:
         max_rules: int | None = None,
         allowlist: str | Iterable[str] | None = None,
         cleanup_on_exit: bool | None = None,
+        keep_permanent_on_exit: bool | None = None,
         runner: Callable[[list[str]], tuple[bool, str, str]] | None = None,
         is_elevated: Callable[[], bool] | None = None,
         local_ips: Callable[[], Iterable[str]] | None = None,
@@ -410,6 +439,10 @@ class FirewallManager:
         self.cleanup_on_exit = (
             cleanup_on_exit if cleanup_on_exit is not None
             else _env_bool("IDPS_FIREWALL_CLEANUP_ON_EXIT", False)
+        )
+        self.keep_permanent_on_exit = (
+            keep_permanent_on_exit if keep_permanent_on_exit is not None
+            else _env_bool("IDPS_FIREWALL_KEEP_PERMANENT_ON_EXIT", True)
         )
         self._runner = runner or run_command
         self._is_elevated_fn = is_elevated or is_process_elevated
@@ -560,19 +593,25 @@ class FirewallManager:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
-    def block_ip(self, ip: str, duration_seconds: float, reason: str = "",
+    def block_ip(self, ip: str, duration_seconds, reason: str = "",
                  incident_id: str | None = None, attack_type: str | None = None, *,
-                 protected_ip: str | None = None, created_by: str | None = None) -> BlockResult:
-        """Block ``ip`` inbound for ``duration_seconds``. Never raises, never waits on netsh."""
+                 protected_ip: str | None = None, created_by: str | None = None,
+                 permanent: bool = False) -> BlockResult:
+        """Block ``ip`` inbound for ``duration_seconds`` (0 or "permanent" = permanent).
+
+        Never raises, never waits on netsh. Permanent blocks go through every
+        protection check and the rule cap exactly like temporary ones.
+        """
         try:
-            return self._block_ip(ip, duration_seconds, reason, incident_id, attack_type,
-                                  protected_ip, created_by)
+            permanent = bool(permanent) or is_permanent_duration(duration_seconds)
+            return self._block_ip(ip, 0 if permanent else duration_seconds, reason, incident_id, attack_type,
+                                  protected_ip, created_by, permanent)
         except Exception as exc:  # firewall errors must never break packet processing
             logger.exception("block_ip failed for %s", ip)
             return BlockResult(FirewallStatus.FAILED, str(ip), detail=f"internal error: {exc}", mode=self.mode)
 
     def _block_ip(self, ip, duration_seconds, reason, incident_id, attack_type,
-                  protected_ip=None, created_by=None) -> BlockResult:
+                  protected_ip=None, created_by=None, permanent=False) -> BlockResult:
         canonical = canonical_ip(ip)
         if canonical is None:
             return BlockResult(FirewallStatus.FAILED, str(ip)[:64], detail="invalid IP address", mode=self.mode)
@@ -593,23 +632,34 @@ class FirewallManager:
             return self._remember(BlockResult(FirewallStatus.SKIPPED_PROTECTED, ip, detail=protected,
                                               mode=self.mode, new=True), now)
 
-        duration = max(1.0, float(duration_seconds or 0))
-        expires = now + duration
+        duration = 0.0 if permanent else max(1.0, float(duration_seconds or 0))
+        expires = PERMANENT_EXPIRES if permanent else now + duration
         with self._lock:
             record = self._active.get(ip)
             if record is not None and self.mode == MODE_ENFORCE and record.mode != MODE_ENFORCE:
                 # A record made in another mode (e.g. DRY_RUN before switching to
                 # enforce) is never reused: apply the real block to the same record.
+                if permanent:
+                    record.permanent = True
                 return self._upgrade_locked(record, now, expires, duration, reason, incident_id, attack_type)
+            if record is not None and permanent and not record.permanent:
+                # Escalation of a running block: the same rule now never expires.
+                record.permanent = True
+                record.expires_at = PERMANENT_EXPIRES
+                record.reason = str(reason or record.reason)[:300]
+                record.incident_id = incident_id or record.incident_id
+                record.updated_at = now
+                self._dirty[record.block_id] = record
+                result = self._result(record)
+                result.upgraded = True
+                return result
             if record is not None:
                 if expires > record.expires_at:
                     record.expires_at = expires
                     record.duration_seconds = max(record.duration_seconds, duration)
                     record.updated_at = now
                     self._dirty[record.block_id] = record
-                return BlockResult(record.status, ip, detail=record.detail or "already blocked; expiry extended",
-                                   expires_at=record.expires_at, new=False, block_id=record.block_id,
-                                   mode=record.mode)
+                return self._result(record)
             if len(self._active) >= self.max_rules:
                 logger.warning("Firewall rule cap %d reached; not blocking %s", self.max_rules, ip)
                 return self._remember(BlockResult(FirewallStatus.CAP_REACHED, ip, new=True,
@@ -617,6 +667,7 @@ class FirewallManager:
             if self.mode == MODE_ENFORCE and not self.elevated:
                 record = self._new_record(ip, reason, incident_id, attack_type, now, expires, duration,
                                           FirewallStatus.FAILED, NOT_ADMIN_REASON, protected_ip, created_by)
+                record.permanent = bool(permanent)
                 self._finish(record)
                 self.last_error = NOT_ADMIN_REASON
                 return self._remember(self._result(record, new=True), now)
@@ -624,6 +675,7 @@ class FirewallManager:
             detail = "dry run: would block inbound traffic" if status is FirewallStatus.DRY_RUN else "queued"
             record = self._new_record(ip, reason, incident_id, attack_type, now, expires, duration, status, detail,
                                       protected_ip, created_by)
+            record.permanent = bool(permanent)
             if status is FirewallStatus.PENDING:
                 try:
                     self._queue.put_nowait(("block", ip))
@@ -699,7 +751,8 @@ class FirewallManager:
                 return BlockResult(FirewallStatus.FAILED, ip, detail="firewall worker queue full", mode=record.mode)
             record.pending_unblock = True
             return BlockResult(FirewallStatus.PENDING, ip, detail="removal queued", block_id=record.block_id,
-                               expires_at=record.expires_at, mode=record.mode)
+                               expires_at=None if record.permanent else record.expires_at, mode=record.mode,
+                               permanent=record.permanent, blocked_at=record.created_at)
 
     def list_blocks(self, include_history: bool = True) -> list[dict[str, Any]]:
         now = self._clock()
@@ -724,6 +777,7 @@ class FirewallManager:
             "active_rules": active,
             "cap": self.max_rules,
             "cleanup_on_exit": self.cleanup_on_exit,
+            "keep_permanent_on_exit": self.keep_permanent_on_exit,
             "allowlist": [str(n) for n in self.allowlist],
             "queue_depth": self._queue.qsize(),
             "worker_alive": bool(self._worker and self._worker.is_alive()),
@@ -765,8 +819,10 @@ class FirewallManager:
 
     @staticmethod
     def _result(record: BlockRecord, new: bool = False) -> BlockResult:
-        return BlockResult(record.status, record.ip, detail=record.detail or "", expires_at=record.expires_at,
-                           new=new, block_id=record.block_id, mode=record.mode)
+        return BlockResult(record.status, record.ip, detail=record.detail or "",
+                           expires_at=None if record.permanent else record.expires_at,
+                           new=new, block_id=record.block_id, mode=record.mode,
+                           permanent=record.permanent, blocked_at=record.created_at)
 
     def _notify(self, record: BlockRecord) -> None:
         payload = record.to_dict(self._clock())
@@ -914,13 +970,15 @@ class FirewallManager:
         now = self._clock()
         with self._lock:
             due = [r for r in self._active.values()
-                   if r.expires_at <= now and r.status is not FirewallStatus.PENDING and r.retry_at <= now]
+                   if not r.permanent and r.expires_at <= now
+                   and r.status is not FirewallStatus.PENDING and r.retry_at <= now]
         for record in due:
             self._remove(record, FirewallStatus.EXPIRED, "block expired")
 
     def _cleanup_all(self) -> None:
         with self._lock:
-            records = [r for r in self._active.values() if r.mode == MODE_ENFORCE]
+            records = [r for r in self._active.values() if r.mode == MODE_ENFORCE
+                       and not (r.permanent and self.keep_permanent_on_exit)]
         for record in records:
             self._remove(record, FirewallStatus.UNBLOCKED, "removed on clean shutdown")
 
@@ -949,12 +1007,14 @@ class FirewallManager:
                         incident_id TEXT, attack_type TEXT, created_at REAL NOT NULL,
                         expires_at REAL NOT NULL, status TEXT NOT NULL, mode TEXT NOT NULL,
                         detail TEXT, updated_at REAL, duration_seconds REAL,
-                        protected_ip TEXT, created_by TEXT)"""
+                        protected_ip TEXT, created_by TEXT, permanent INTEGER NOT NULL DEFAULT 0)"""
                 )
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(firewall_blocks)")}
                 for column in ("protected_ip", "created_by"):
                     if column not in columns:
                         conn.execute(f"ALTER TABLE firewall_blocks ADD COLUMN {column} TEXT")
+                if "permanent" not in columns:  # databases from before task 3: default 0
+                    conn.execute("ALTER TABLE firewall_blocks ADD COLUMN permanent INTEGER NOT NULL DEFAULT 0")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_fw_status ON firewall_blocks(status)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_fw_updated ON firewall_blocks(updated_at)")
                 cutoff = self._clock() - RETENTION_DAYS * 86400
@@ -973,7 +1033,8 @@ class FirewallManager:
             pending = list(self._dirty.values())
             rows = [
                 (r.block_id, r.ip, r.reason, r.incident_id, r.attack_type, r.created_at, r.expires_at,
-                 r.status.value, r.mode, r.detail, r.updated_at, r.duration_seconds, r.protected_ip, r.created_by)
+                 r.status.value, r.mode, r.detail, r.updated_at, r.duration_seconds, r.protected_ip, r.created_by,
+                 int(bool(r.permanent)))
                 for r in self._dirty.values()
             ]
             self._dirty = {}
@@ -984,7 +1045,7 @@ class FirewallManager:
                 conn.executemany(
                     "INSERT OR REPLACE INTO firewall_blocks (block_id, ip, reason, incident_id, attack_type, "
                     "created_at, expires_at, status, mode, detail, updated_at, duration_seconds, "
-                    "protected_ip, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "protected_ip, created_by, permanent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     rows,
                 )
         except sqlite3.Error:
@@ -1021,6 +1082,7 @@ class FirewallManager:
                     mode=data["mode"], detail=data["detail"], updated_at=data["updated_at"] or data["created_at"],
                     duration_seconds=data["duration_seconds"] or 0.0,
                     protected_ip=data.get("protected_ip"), created_by=data.get("created_by"),
+                    permanent=bool(data.get("permanent")),
                 )
                 if status in _ACTIVE_STATES and canonical_ip(record.ip) != record.ip:
                     logger.warning("Ignoring persisted block with invalid IP %r", record.ip[:64])
