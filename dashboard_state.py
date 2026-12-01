@@ -433,13 +433,17 @@ _risk_series: dict[str, dict[Any, "OrderedDict[int, _RiskBucket]"]] = {name: {} 
 _markers: deque[dict[str, Any]] = deque(maxlen=_MAX_MARKERS)
 
 
-def _series_key(record: dict[str, Any]):
-    """The tenant key of a record: its protected endpoint (or destination)."""
-    return record.get("protected_ip") or record.get("destination_ip") or record.get("source_ip")
+def _series_key(record: dict[str, Any]) -> tuple:
+    """The tenant key of a record: its protected endpoint, or (without one) both
+    destination and source, so it is visible to whichever side is protected,
+    exactly like the tables (task 3 low item: it used to keep only one of them)."""
+    if record.get("protected_ip"):
+        return (record["protected_ip"],)
+    return tuple(ip for ip in (record.get("destination_ip"), record.get("source_ip")) if ip) or (None,)
 
 
-def _key_visible(key, protected_ips: set[str] | None) -> bool:
-    return protected_ips is None or (key is not None and key in protected_ips)
+def _key_visible(key: tuple, protected_ips: set[str] | None) -> bool:
+    return protected_ips is None or any(ip is not None and ip in protected_ips for ip in key)
 
 
 def _add_to_series(record: dict[str, Any]) -> None:
@@ -516,7 +520,7 @@ def get_risk_timeseries(range_name: str = "15m", protected_ips: set[str] | None 
                     for attack, c in bucket.types.items():
                         types[i][attack] = types[i].get(attack, 0) + c
         markers = [dict(m) for m in _markers
-                   if m["t"] >= t0 and (protected_ips is None or m.get("protected_ip") in protected_ips)]
+                   if m["t"] >= t0 and _key_visible((m.get("protected_ip"), m.get("ip")), protected_ips)]
     totals: dict[str, int] = {}
     for per in types:
         for attack, c in per.items():

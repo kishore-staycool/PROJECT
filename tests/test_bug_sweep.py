@@ -412,3 +412,30 @@ def test_p31_app_import_keeps_the_real_models():
 
     for attr in model_integrity.MODEL_ATTRS:
         assert not str(getattr(detect, attr)).endswith(model_integrity.REFUSED_SUFFIX)
+
+
+# --- task 3 low item: risk-series visibility matches the tables -------------------
+def test_risk_series_visible_to_either_protected_side():
+    import time
+
+    import dashboard_state as ds
+
+    ds.clear_dashboard_state()
+    try:
+        now = time.time()
+        # no protected_ip: an outbound record whose protected side is the SOURCE
+        ds.record_risk_entry(source_ip="10.5.5.5", destination_ip="203.0.113.7", risk_score=70.0,
+                             risk_level="HIGH", timestamp=now)
+        ds.record_risk_entry(source_ip="203.0.113.8", destination_ip="10.6.6.6", risk_score=40.0,
+                             risk_level="MEDIUM", protected_ip="10.6.6.6", timestamp=now)
+        mine = ds.get_risk_timeseries("15m", protected_ips={"10.5.5.5"}, now=now)
+        other = ds.get_risk_timeseries("15m", protected_ips={"10.6.6.6"}, now=now)
+        assert sum(mine["count"]) == 1 and mine["summary"]["peak"] == 70.0
+        assert sum(other["count"]) == 1 and other["summary"]["peak"] == 40.0
+        assert sum(ds.get_risk_timeseries("15m", now=now)["count"]) == 2
+        # a manual block marker without protected_ip is visible to the owner of its IP
+        ds.record_firewall_marker("block", ip="10.5.5.5", timestamp=now)
+        assert len(ds.get_risk_timeseries("15m", protected_ips={"10.5.5.5"}, now=now)["markers"]) == 1
+        assert ds.get_risk_timeseries("15m", protected_ips={"10.6.6.6"}, now=now)["markers"] == []
+    finally:
+        ds.clear_dashboard_state()
