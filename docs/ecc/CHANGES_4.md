@@ -320,3 +320,26 @@ ee7b31e feat(policy): shared 5-step escalation ladder for DoS and BruteForce
 425b6dc docs(ecc): add ECC task 4 (escalation ladder, alert storm, sound, bug sweep, exe hygiene)
 (+ this commit: docs(ecc): CHANGES_4.md)
 ```
+
+## Real exe build and launch check (follow-up request)
+
+The earlier `dist/CHIPI-IDPS` was a stale pre-task-4 build (3 Oct) that still shipped `.env` and a populated `data/`. It was moved aside, unchanged, to `D:\ECC_IDPS_stale_dist_pre_task4` so the account databases in it were not deleted; delete that folder when it is no longer needed. An old `dist/CHIPI-IDPS.zip` from before task 4 is still in `dist/` and was not opened; it probably contains the same `.env`.
+
+- **Build:** `python Build_exe.py --no-shortcut` (PyInstaller 6.22.3 and pywebview 6.2.1, installed into `.venv` for this).
+  - The first attempt failed at COLLECT with `PermissionError: Access is denied` while PyInstaller removed `dist\CHIPI-IDPS`, which looks like a transient file lock. Its partial output was deleted and the build rerun.
+  - The rerun succeeded: 2026-12-01 13:27:50 to 13:33:20 (about 5.5 min), exit 0.
+- **Output:** `D:\ECC_IDPS\dist\CHIPI-IDPS\CHIPI-IDPS.exe`, 53,329,970 bytes, SHA-256 `5d16df26905234b999e6e8baa957e341f1a359b821890530ca8b57251ce5875b`. The folder is 1.7 GB with 17,346 files.
+  - Built with `--noupx`.
+  - Version resource: CompanyName "CHIPI-IDPS Project", ProductName "CHIPI-IDPS", ProductVersion 1.0.0, OriginalFilename "CHIPI-IDPS.exe".
+- **Contents:** no `.env`, no `chipi_local.env` and no `*.db` anywhere in the folder. `data/`, `data/capture_sessions/` and `logs/` are empty. `.env.example`, `model_hashes.json`, `best_model.keras` and `anomaly_isolation_forest.pkl` sit beside the exe.
+- **Launch check:**
+  - **Setup:** the exe itself, not `python app.py`, run from a copy outside the repo so `dist/` stays unpopulated.
+  - **Environment:**
+    - `__COMPAT_LAYER=RunAsInvoker`, because the shell is not elevated and the exe requests admin.
+    - `IDPS_FIREWALL_MODE=off`, so no netsh runs.
+    - `runtime_config.json` names a nonexistent capture interface, so no packet capture starts.
+  - **Result:**
+    - `GET http://127.0.0.1:5050/` returned **HTTP 200** (92,878 bytes, title "CHIPI — AI SOC / IDS / IPS") 14 s after start.
+    - `/api/auth/me` returned 401, as expected without a login.
+    - After stopping the process tree, nothing was listening on port 5050.
+- **Not covered:** the native window and the admin-elevated path (SmartScreen, UAC, real firewall rules) need a manual run on the target machine; see the lab checklist.
