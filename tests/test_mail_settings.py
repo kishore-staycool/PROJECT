@@ -197,3 +197,15 @@ def test_test_mail_is_rate_limited(env):
     codes = [client.post("/api/settings/mail/test").status_code for _ in range(6)]
     assert codes == [200] * 5 + [429]
     app.mail_test_limiter._events.clear()
+
+
+
+def test_saved_config_never_mixes_with_env_user_name(env):
+    app, client, _, monkeypatch = env
+    _admin(app, monkeypatch)
+    monkeypatch.setenv("IDPS_SMTP_USERNAME", "env-user")
+    client.put("/api/settings/mail", json={"host": "smtp.example.com", "from_addr": "a@example.com",
+                                           "password": PASSWORD})  # no user name saved
+    assert client.post("/api/settings/mail/test").status_code == 200
+    assert _RecordingSMTP.sent[-1][2] == "a@example.com"  # the saved sender, not the .env user
+    app.mail_test_limiter._events.clear()

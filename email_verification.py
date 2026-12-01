@@ -66,7 +66,14 @@ def smtp_send(to_addr: str, subject: str, body: str) -> bool:
     hostname, so the SMTP password and verification codes could be
     intercepted by anyone on the network path.
     """
-    host, port, from_addr, password = _get_smtp_config()
+    # one snapshot: host, sender, user name and password always come from the same source
+    saved = _saved_config()
+    if saved:
+        host, port, from_addr, password = saved["host"], int(saved["port"]), saved["from_addr"], saved["password"]
+        username = saved.get("username") or from_addr
+    else:
+        host, port, from_addr, password = _get_smtp_config()
+        username = os.getenv("IDPS_SMTP_USERNAME", "").strip() or from_addr
     if not all([host, from_addr, password]):
         logger.error("SMTP not configured")
         return False
@@ -76,8 +83,6 @@ def smtp_send(to_addr: str, subject: str, body: str) -> bool:
     msg["To"] = to_addr
     with smtplib.SMTP(host, port, timeout=10) as server:
         server.starttls(context=ssl.create_default_context())
-        saved = _saved_config()
-        username = (saved or {}).get("username") or os.getenv("IDPS_SMTP_USERNAME", "").strip() or from_addr
         server.login(username, password)
         server.send_message(msg)
     return True
