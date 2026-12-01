@@ -26,7 +26,8 @@ real data/ folder is never touched.
 Test-only routes (only in this mock runner):
   GET  /__test__/outbox     captured mails, last verification token, fake netsh calls
   GET  /__test__/fake-endpoint
-  POST /__test__/scenario?name=portscan|portscan-repeat|dos|ddos|bruteforce|webattack|benign
+  POST /__test__/scenario?name=portscan|portscan-repeat|dos|ddos|bruteforce|webattack|benign|
+                              dos-repeat|dos-severe|mode-switch
 
 Usage:
     .venv\\Scripts\\python.exe tools\\mock_server.py [--workdir DIR] [--port 5050] [--pps 40]
@@ -206,6 +207,7 @@ class FakeSniffer:
         self.last_error_type = None
         self.last_error_message = None
         self.replayed: list[dict] = []
+        self.actions: dict = {}  # name -> callable, run when a scenario reaches ("action", name)
 
     @property
     def running(self):
@@ -226,18 +228,30 @@ class FakeSniffer:
         self._scenarios.put(name)
 
     def _replay(self, name, callback):
+        import policy_engine
+
         packets = attack_scenarios.build(name)
+        settings = attack_scenarios.SCENARIO_SETTINGS.get(name, {})
+        saved_risk = policy_engine.PERMANENT_TIERS["risk_score"]
+        if "permanent_risk_score" in settings:
+            policy_engine.PERMANENT_TIERS["risk_score"] = settings["permanent_risk_score"]
         base = SIM.begin()
         started = time.time()
-        for offset, packet in packets:
-            if self._stop.is_set():
-                break
-            SIM.set(base + offset)
-            try:
-                callback(packet)
-            except Exception:
-                pass
-        SIM.end()
+        try:
+            for offset, packet in packets:
+                if self._stop.is_set():
+                    break
+                SIM.set(base + offset)
+                try:
+                    if isinstance(packet, tuple) and packet[0] == attack_scenarios.ACTION:
+                        self.actions[packet[1]]()
+                    else:
+                        callback(packet)
+                except Exception:
+                    pass
+        finally:
+            policy_engine.PERMANENT_TIERS["risk_score"] = saved_risk
+            SIM.end()
         self.replayed.append({"name": name, "packets": len(packets),
                               "seconds": round(time.time() - started, 2)})
 
@@ -282,8 +296,22 @@ def build_app(pps: float, scenario: str | None, firewall_mode: str, not_admin: b
     import network_identity
     from flask import jsonify, request
 
+    import policy_engine
+    from types import SimpleNamespace
+
     # detect.py itself is unchanged; only the clock it is given is simulated.
     detect.classify = lambda packet: detect._classify_at(packet, SIM.now())
+    # The policy's offence episodes follow the same (scenario) clock.
+    policy_engine.time = SimpleNamespace(time=SIM.now, sleep=time.sleep)
+
+    def switch_to_enforce():
+        """mode-switch scenario: dry_run -> enforce, with the in-memory fake netsh."""
+        manager = app_module.firewall_manager
+        manager._runner = FakeNetsh()
+        manager._is_elevated_fn = lambda: not not_admin
+        manager._elevated = not not_admin
+        manager.mode = "enforce"
+        manager.set_mode_source("mock_server mode-switch scenario")
 
     if firewall_mode == "enforce-fake":
         from firewall import FirewallManager
@@ -310,7 +338,12 @@ def build_app(pps: float, scenario: str | None, firewall_mode: str, not_admin: b
     capture_session.get_local_ips_cached = local_ips_with_fake
     app_module.is_local_ip = is_local_with_fake
     app_module.resolve_capture_interface = lambda config, names=None: FAKE_INTERFACE
-    app_module.ids_app.sniffer_factory = lambda interface=None: FakeSniffer(interface, pps=pps, scenario=scenario)
+    def make_sniffer(interface=None):
+        sniffer = FakeSniffer(interface, pps=pps, scenario=scenario)
+        sniffer.actions["switch-to-enforce"] = switch_to_enforce
+        return sniffer
+
+    app_module.ids_app.sniffer_factory = make_sniffer
     app_module.ids_app.capture_attributor._local_ips = local_ips_with_fake
 
     @app_module.app.get("/__test__/outbox")

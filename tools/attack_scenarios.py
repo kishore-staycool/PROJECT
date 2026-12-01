@@ -130,10 +130,10 @@ def wire(scenario: Scenario) -> Scenario:
     """Re-dissect each packet from its bytes, like packets from the sniffer.
 
     Scapy then serves len()/bytes() from its cache instead of rebuilding the
-    synthetic packet for every consumer in the pipeline.
+    synthetic packet for every consumer in the pipeline. Actions pass through.
     """
     IP, _, _, _ = _layers()
-    return [(t, IP(bytes(p))) for t, p in scenario]
+    return [(t, p if isinstance(p, tuple) else IP(bytes(p))) for t, p in scenario]
 
 
 def build(name: str) -> Scenario:
@@ -164,3 +164,48 @@ EXPECTED: dict[str, dict] = {
     "webattack": {"attack_type": "WebAttack", "action": "NOTIFY", "firewall": "ALERT_ONLY"},
     "benign": {"incidents": 0, "blocks": 0},
 }
+
+
+# ---------------------------------------------------------------------------
+# Task 3 scenarios. Items may also be (offset, ("action", name)): the replayer
+# runs the named action at that moment (e.g. switching the firewall mode).
+# ---------------------------------------------------------------------------
+ACTION = "action"
+
+
+def _shift(scenario: Scenario, by: float) -> Scenario:
+    return [(t + by, p) for t, p in scenario]
+
+
+def dos_repeat(gap: float = 300.0) -> Scenario:
+    """Two DoS floods from one source, 5 min apart: the 2nd is a repeat offence -> PERMANENT."""
+    first = dos()
+    return first + _shift(dos(), first[-1][0] + gap)
+
+
+def dos_severe() -> Scenario:
+    """The heaviest single-source flood. Synthetic SYN floods top out at a detect.py
+    fusion risk of ~90 (risk_engine ~87), so the mock runner and the test lower
+    IDPS_PERMANENT_RISK_SCORE to 90 for this scenario (SCENARIO_SETTINGS)."""
+    return dos(seconds=15.0, pps=1500.0)
+
+
+def mode_switch() -> Scenario:
+    """A DoS in dry_run, the firewall switched to enforce mid-flood, the flood goes on:
+    the stale DRY_RUN record must become a real block (same offence, not permanent)."""
+    first = dos(seconds=10.0)
+    switch_at = first[-1][0] + 0.5
+    return first + [(switch_at, (ACTION, "switch-to-enforce"))] + _shift(dos(seconds=5.0), switch_at + 0.5)
+
+
+SCENARIOS.update({"dos-repeat": dos_repeat, "dos-severe": dos_severe, "mode-switch": mode_switch})
+
+# Policy overrides a scenario needs while it replays (restored afterwards).
+SCENARIO_SETTINGS: dict[str, dict] = {"dos-severe": {"permanent_risk_score": 90.0}}
+
+EXPECTED.update({
+    "dos-repeat": {"attack_type": "DoS", "first": "temporary", "second": "PERMANENT",
+                   "reason": "Repeat offender: 2nd DoS in 24 h"},
+    "dos-severe": {"attack_type": "DoS", "permanent": True, "reason": "Severe DoS: risk"},
+    "mode-switch": {"attack_type": "DoS", "before": "DRY_RUN", "after": "BLOCKED", "permanent": False},
+})
