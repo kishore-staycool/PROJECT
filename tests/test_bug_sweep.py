@@ -353,3 +353,62 @@ def test_p34_sniffer_demo_loop_sleeps():
              and "running" in ast.unparse(n.test)]
     assert loops and all("time.sleep" in ast.unparse(loop) for loop in loops)
     assert not any(isinstance(b, ast.Pass) for loop in loops for b in loop.body)
+
+
+# --- P31: model files are verified before detect.py unpickles them ----------------
+def test_p31_shipped_model_hashes_match():
+    from pathlib import Path
+
+    import model_integrity
+
+    repo = Path(__file__).resolve().parent.parent
+    hashes = model_integrity.load_hashes(repo / "model_hashes.json")
+    for name in ("scaler.pkl", "anomaly_isolation_forest.pkl", "best_model.keras"):
+        assert hashes[name] == model_integrity.sha256(repo / name)
+
+
+def test_p31_tampered_or_unknown_model_is_not_loaded(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    import model_integrity
+
+    good = tmp_path / "scaler.pkl"
+    good.write_bytes(b"trusted")
+    evil = tmp_path / "anomaly_isolation_forest.pkl"
+    evil.write_bytes(b"tampered")
+    other = tmp_path / "attacker.pkl"
+    other.write_bytes(b"x")
+    hashes = {"scaler.pkl": model_integrity.sha256(good), "anomaly_isolation_forest.pkl": "0" * 64}
+    fake = SimpleNamespace(SCALER_PATH=str(good), ANOMALY_MODEL_PATH=str(evil), MODEL_PATH=str(other))
+    monkeypatch.delenv("IDPS_VERIFY_MODELS", raising=False)
+    problems = model_integrity.guard_detect_models(fake, hashes)
+    assert len(problems) == 2
+    assert fake.SCALER_PATH == str(good)  # verified: unchanged
+    assert fake.ANOMALY_MODEL_PATH.endswith(model_integrity.REFUSED_SUFFIX)
+    assert fake.MODEL_PATH.endswith(model_integrity.REFUSED_SUFFIX)  # not listed at all
+    assert not os.path.exists(fake.ANOMALY_MODEL_PATH)  # detect.py then reports "file not found"
+
+
+def test_p31_check_can_be_disabled_and_missing_list_is_tolerated(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import model_integrity
+
+    p = tmp_path / "scaler.pkl"
+    p.write_bytes(b"x")
+    fake = SimpleNamespace(SCALER_PATH=str(p), ANOMALY_MODEL_PATH=None, MODEL_PATH=None)
+    monkeypatch.setenv("IDPS_VERIFY_MODELS", "false")
+    assert model_integrity.guard_detect_models(fake, {}) == [] and fake.SCALER_PATH == str(p)
+    monkeypatch.delenv("IDPS_VERIFY_MODELS")
+    monkeypatch.setattr(model_integrity, "_hash_file_candidates", lambda: [tmp_path / "none.json"])
+    assert model_integrity.guard_detect_models(fake) == [] and fake.SCALER_PATH == str(p)
+
+
+def test_p31_app_import_keeps_the_real_models():
+    import app  # noqa: F401  (guard ran at import)
+    import detect
+    import model_integrity
+
+    for attr in model_integrity.MODEL_ATTRS:
+        assert not str(getattr(detect, attr)).endswith(model_integrity.REFUSED_SUFFIX)

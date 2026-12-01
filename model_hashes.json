@@ -1,0 +1,7 @@
+{
+  "sha256": {
+    "anomaly_isolation_forest.pkl": "92f10ae16d0bd22c64d259984f6a658123927522de34925ebfdce3e40e02d08c",
+    "best_model.keras": "b8d44772e091aced40836d1a6b511efa51c1eec179908f0373b5f4335bad633d",
+    "scaler.pkl": "a21db8dba087a7a08e8fdf762e3936dd3055c8ce8f06ba1dddf91a61eeb4063c"
+  }
+}

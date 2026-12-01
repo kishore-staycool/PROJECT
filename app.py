@@ -95,6 +95,7 @@ from settings_api import create_settings_blueprint
 from capture_session_api import create_capture_session_blueprint
 
 import detect
+import model_integrity
 import risk_engine
 from policy_engine import PolicyActionType, policy_engine
 from firewall import FirewallStatus, canonical_ip, firewall_manager
@@ -158,6 +159,10 @@ _model_warmup_done = threading.Event()
 def models_ready() -> bool:
     """True once the background warm-up has finished loading detect.py's models."""
     return _model_warmup_done.is_set()
+
+
+# P31: detect.py unpickles model files; verify them before the first load.
+model_integrity.guard_detect_models(detect)
 
 
 def warm_up_models_async() -> threading.Thread:
