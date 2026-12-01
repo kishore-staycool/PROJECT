@@ -438,20 +438,28 @@ _last_decision_lock = threading.Lock()
 
 
 def _new_offence(kind: str, ip: str, now: float) -> bool:
-    """True when this decision starts a new offence for (kind, ip)."""
+    """True when this decision starts a new offence for (kind, ip). Check-and-set is
+    atomic, so two threads can never both open the same offence."""
     key = (str(kind), str(ip))
     with _last_decision_lock:
         last = _last_decision.get(key)
-    if last is None:
-        # After a restart (or eviction) an ongoing attack continues the newest
-        # persisted offence instead of opening a second one.
-        last = offence_log.latest(kind, ip, now)
-    with _last_decision_lock:
+        if last is None:
+            # After a restart (or eviction) an ongoing attack continues the newest
+            # persisted offence instead of opening a second one.
+            last = offence_log.latest(kind, ip, now)
         _last_decision[key] = now
         _last_decision.move_to_end(key)
         while len(_last_decision) > MAX_TRACKED_SOURCES:
             _last_decision.popitem(last=False)
     return last is None or now - last > PERMANENT_TIERS["offence_gap_seconds"]
+
+
+def forget_episode(kind: str, ip: str) -> None:
+    """The block for a new offence was not applied (refused, failed, cap): forget the
+    episode start so the next packet of the attack opens the offence again, instead of
+    the whole episode being lost."""
+    with _last_decision_lock:
+        _last_decision.pop((str(kind), str(ip)), None)
 
 
 def record_offence(kind: str, ip: str, now: Optional[float] = None) -> None:
@@ -640,6 +648,10 @@ class _PolicyEngine:
     @staticmethod
     def record_offence(kind: str, ip: str, now: Optional[float] = None) -> None:
         record_offence(kind, ip, now)
+
+    @staticmethod
+    def forget_episode(kind: str, ip: str) -> None:
+        forget_episode(kind, ip)
 
     @staticmethod
     def reset() -> None:

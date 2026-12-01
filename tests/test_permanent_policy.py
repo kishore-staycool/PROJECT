@@ -312,3 +312,15 @@ def test_permanent_cap_falls_back_to_temporary(tmp_path):
     assert "permanent cap 1 reached" in b2["reason"] and b2["duration_seconds"] == 3600
     assert fw.status()["active_permanent"] == 1 and fw.status()["max_permanent"] == 1
     fw.shutdown(timeout=1)
+
+
+
+def test_offence_is_not_lost_when_the_first_block_fails():
+    """Review fix: a refused first block no longer swallows the whole episode."""
+    d = evaluate(risk(), det(), now=0, context={})
+    assert d.new_offence
+    policy_engine.forget_episode("DoS", SRC)  # what app.py does when the block was not applied
+    d2 = evaluate(risk(), det(), now=5, context={})
+    assert d2.new_offence  # the next packet opens the offence again
+    policy_engine.record_offence("DoS", SRC, now=5)
+    assert not evaluate(risk(), det(), now=10, context={}).new_offence

@@ -2179,6 +2179,9 @@ class AIIDPSApplication:
             if policy.new_offence and fw.applied:
                 # one offence per attack episode, only when the block was applied
                 policy_engine.record_offence(policy.attack_type, policy.src_ip)
+            elif policy.new_offence:
+                # not applied: the next packet of this episode tries again
+                policy_engine.forget_episode(policy.attack_type, policy.src_ip)
         elif policy.src_ip in firewall_manager.active_ips():
             firewall_status = None  # still blocked by an earlier decision: keep that state
         else:
