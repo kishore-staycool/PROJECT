@@ -40,10 +40,20 @@ def ensure_local_config(folder: str | os.PathLike | None = None) -> str:
         f"IDPS_FLASK_SECRET={secrets.token_hex(32)}\n"
     )
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Written to a temporary file first and then linked into place: a concurrent
+    # reader never sees a half-written file, and an existing file is never replaced.
+    tmp = path.with_name(f".{LOCAL_CONFIG_NAME}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:  # created concurrently: use that one
-        return str(path)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(content)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:  # created concurrently: use that one
+            pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     return str(path)
