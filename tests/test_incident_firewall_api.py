@@ -282,7 +282,23 @@ def test_reconnaissance_without_new_alert_is_dashboard_only(app_module, env):
     assert env.incidents.list_active() == [] and env.mails == []
 
 
-def test_high_risk_bruteforce_alerts_then_escalates(app_module, env, monkeypatch):
+def test_high_risk_bruteforce_blocks_on_first_sighting(app_module, env, monkeypatch):
+    """Task 4: a HIGH_RISK BruteForce is step 1 of the ladder (1 h block)."""
+    monkeypatch.setattr(app_module.ids_app, "resolve_protected_match",
+                        lambda s, d: SimpleNamespace(protected_ip="10.99.0.5", owner_user_id=None))
+    bf = _detection(attack_type=None, suspected_attack_type="BruteForce", is_attack=False,
+                    severity="HIGH_RISK", classification="NORMAL", risk_score=0.72, dst_port=22)
+    app_module.ids_app.handle_high_risk(bf, "10.99.0.5")
+    (inc,) = env.incidents.list_active()
+    assert inc["attack_type"] == "BruteForce" and inc["classification"] == "HIGH_RISK"
+    assert inc["policy_action"] == "BLOCK" and inc["firewall_status"] == "DRY_RUN"
+    assert "step 1/5" in inc["policy_reason"] and 3590 < inc["remaining_seconds"] <= 3600
+    assert env.mails == [(inc["incident_id"], "BLOCK")]
+
+
+def test_high_risk_bruteforce_alerts_then_escalates_when_disabled(app_module, env, monkeypatch):
+    import policy_engine
+    monkeypatch.setattr(policy_engine, "BLOCK_HIGH_RISK_BRUTEFORCE", False)
     monkeypatch.setattr(app_module.ids_app, "resolve_protected_match",
                         lambda s, d: SimpleNamespace(protected_ip="10.99.0.5", owner_user_id=None))
     bf = _detection(attack_type=None, suspected_attack_type="BruteForce", is_attack=False,

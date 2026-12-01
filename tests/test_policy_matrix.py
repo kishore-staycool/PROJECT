@@ -65,7 +65,20 @@ def test_bruteforce_attack_blocks_60_min():
     assert d.action is A.BLOCK and d.duration_seconds == 3600
 
 
-def test_bruteforce_high_risk_alerts():
+def test_bruteforce_high_risk_blocks_1h_on_first_sighting():
+    d = evaluate(risk(RiskLevel.LOW, 30), bf_high_risk(), now=0)
+    assert d.action is A.BLOCK and d.classification == "HIGH_RISK" and d.attack_type == "BruteForce"
+    assert d.rule == "bruteforce_high_risk" and d.duration_seconds == 3600 and not d.permanent
+    assert "step 1/5" in d.reason and d.new_offence
+
+
+@pytest.fixture()
+def high_risk_bf_alert_only(monkeypatch):
+    """IDPS_BLOCK_HIGH_RISK_BRUTEFORCE=false: the task 2 alert + escalation behaviour."""
+    monkeypatch.setattr(policy_engine, "BLOCK_HIGH_RISK_BRUTEFORCE", False)
+
+
+def test_bruteforce_high_risk_alerts_when_disabled(high_risk_bf_alert_only):
     d = evaluate(risk(RiskLevel.LOW, 30), bf_high_risk(), now=0)
     assert d.action is A.NOTIFY and d.classification == "HIGH_RISK" and d.attack_type == "BruteForce"
     assert d.rule == "bruteforce_high_risk"
@@ -137,13 +150,13 @@ def test_recon_counters_are_per_source():
     assert evaluate(risk(), recon("10.9.9.3"), now=2).action is A.NOTIFY
 
 
-def test_bruteforce_high_risk_escalates_on_second_event():
+def test_bruteforce_high_risk_escalates_on_second_event(high_risk_bf_alert_only):
     assert evaluate(risk(), bf_high_risk(), now=0).action is A.NOTIFY
     d = evaluate(risk(), bf_high_risk(), now=599)
     assert d.action is A.TEMP_BLOCK and d.escalated and d.duration_seconds == 900
 
 
-def test_bruteforce_high_risk_window_expires():
+def test_bruteforce_high_risk_window_expires(high_risk_bf_alert_only):
     evaluate(risk(), bf_high_risk(), now=0)
     assert evaluate(risk(), bf_high_risk(), now=601).action is A.NOTIFY
 

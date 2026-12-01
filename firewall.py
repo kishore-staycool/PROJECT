@@ -663,12 +663,18 @@ class FirewallManager:
                 result.upgraded = True
                 return result
             if record is not None:
+                step_up = not record.permanent and not permanent and duration > record.duration_seconds
                 if expires > record.expires_at:
                     record.expires_at = expires
                     record.duration_seconds = max(record.duration_seconds, duration)
                     record.updated_at = now
+                    if step_up:  # escalation ladder: a longer step on a running block
+                        record.reason = str(reason or record.reason)[:300]
+                        record.incident_id = incident_id or record.incident_id
                     self._dirty[record.block_id] = record
-                return self._result(record)
+                result = self._result(record)
+                result.upgraded = step_up and expires >= record.expires_at
+                return result
             if len(self._active) >= self.max_rules:
                 logger.warning("Firewall rule cap %d reached; not blocking %s", self.max_rules, ip)
                 return self._remember(BlockResult(FirewallStatus.CAP_REACHED, ip, new=True,

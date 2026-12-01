@@ -159,7 +159,7 @@ EXPECTED: dict[str, dict] = {
                         "firewall": "DRY_RUN"},
     "dos": {"attack_type": "DoS", "classification": "ATTACK", "action": "BLOCK", "firewall": "DRY_RUN"},
     "ddos": {"attack_type": "DDoS", "classification": "ATTACK", "action": "BLOCK", "firewall": "DRY_RUN"},
-    "bruteforce": {"attack_type": "BruteForce", "classification": "HIGH_RISK", "action": "TEMP_BLOCK",
+    "bruteforce": {"attack_type": "BruteForce", "classification": "HIGH_RISK", "action": "BLOCK",
                    "firewall": "DRY_RUN"},
     "webattack": {"attack_type": "WebAttack", "action": "NOTIFY", "firewall": "ALERT_ONLY"},
     "benign": {"incidents": 0, "blocks": 0},
@@ -178,9 +178,12 @@ def _shift(scenario: Scenario, by: float) -> Scenario:
 
 
 def dos_repeat(gap: float = 300.0) -> Scenario:
-    """Two DoS floods from one source, 5 min apart: the 2nd is a repeat offence -> PERMANENT."""
+    """Two DoS floods from one source, 5 min apart, the operator unblocking it in
+    between: the 2nd flood is the 2nd offence -> ladder step 2 (2 h). A manual
+    unblock never lowers the offence count."""
     first = dos()
-    return first + _shift(dos(), first[-1][0] + gap)
+    unblock_at = first[-1][0] + gap / 2
+    return first + [(unblock_at, (ACTION, "unblock-attacker"))] + _shift(dos(), first[-1][0] + gap)
 
 
 def dos_severe() -> Scenario:
@@ -204,8 +207,8 @@ SCENARIOS.update({"dos-repeat": dos_repeat, "dos-severe": dos_severe, "mode-swit
 SCENARIO_SETTINGS: dict[str, dict] = {"dos-severe": {"permanent_risk_score": 90.0}}
 
 EXPECTED.update({
-    "dos-repeat": {"attack_type": "DoS", "first": "temporary", "second": "PERMANENT",
-                   "reason": "Repeat offender: 2nd DoS in 24 h"},
+    "dos-repeat": {"attack_type": "DoS", "first_seconds": 3600, "second_seconds": 7200,
+                   "reason": "DoS (ATTACK): 2nd offence, step 2/5 -- block 2 h"},
     "dos-severe": {"attack_type": "DoS", "permanent": True, "reason": "Severe DoS: risk"},
     "mode-switch": {"attack_type": "DoS", "before": "DRY_RUN", "after": "BLOCKED", "permanent": False},
 })

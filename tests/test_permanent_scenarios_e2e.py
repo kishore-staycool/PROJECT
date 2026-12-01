@@ -61,7 +61,8 @@ def run_scenario(monkeypatch, tmp_path):
         snapshots.append(("before-switch", [dict(b) for b in fw.list_blocks()]))
         fw.mode = "enforce"
 
-    actions = {"switch-to-enforce": switch_to_enforce}
+    actions = {"switch-to-enforce": switch_to_enforce,
+               "unblock-attacker": lambda: snapshots.append(("unblock", fw.unblock_ip(sc.ATTACKER).to_dict()))}
 
     def run(name, between=None):
         settings = sc.SCENARIO_SETTINGS.get(name, {})
@@ -91,28 +92,21 @@ def _dos_blocks(result):
     return [b for b in result.fw.list_blocks() if b["ip"] == sc.ATTACKER]
 
 
-def test_dos_repeat_second_flood_is_permanent(run_scenario):
-    seen = {}
-
-    def after_first_flood():
-        (block,) = [b for b in _dos_blocks(SimpleNamespace(fw=fw_holder["fw"])) if b["active"]]
-        seen["first"] = dict(block)
-
-    fw_holder = {}
-    import app
-    fw_holder["fw"] = app.firewall_manager
-    # gap starts right after the first 10 s flood
-    result = run_scenario("dos-repeat", between=(150.0, after_first_flood))
-    first = seen["first"]
-    assert first["permanent"] is False and first["status"] == "DRY_RUN"
-    assert first["duration_seconds"] == 3600 and first["expires_at"] > first["blocked_at"] + 3590
-    (block,) = [b for b in _dos_blocks(result) if b["active"]]
-    assert block["permanent"] is True and block["expires_at"] is None and block["remaining_seconds"] is None
-    assert block["block_id"] == first["block_id"]  # the same record, upgraded in place
-    assert block["reason"].startswith("Repeat offender: 2nd DoS in 24 h")
+def test_dos_repeat_second_flood_is_ladder_step_2(run_scenario):
+    """Flood -> 1 h block -> operator unblocks -> flood again -> 2 h block (the count is kept)."""
+    expected = sc.EXPECTED["dos-repeat"]
+    result = run_scenario("dos-repeat")
+    (label, unblocked), = result.snapshots
+    assert label == "unblock" and unblocked["status"] == "UNBLOCKED"
+    blocks = sorted(_dos_blocks(result), key=lambda b: b["blocked_at"])
+    first, second = blocks[0], blocks[-1]
+    assert first["status"] == "UNBLOCKED" and first["duration_seconds"] == expected["first_seconds"]
+    assert first["reason"].startswith("DoS (ATTACK): 1st offence, step 1/5")
+    assert second["active"] and second["status"] == "DRY_RUN" and not second["permanent"]
+    assert second["duration_seconds"] == expected["second_seconds"] and second["reason"] == expected["reason"]
+    assert second["expires_at"] > second["blocked_at"] + expected["second_seconds"] - 10
     incident = max((i for i in result.incidents if i["attack_type"] == "DoS"), key=lambda i: i["last_seen"])
-    assert incident["permanent"] is True and incident["expires_at"] is None
-    assert incident["block_reason"].startswith("Repeat offender: 2nd DoS in 24 h")
+    assert incident["permanent"] is False and incident["block_reason"] == expected["reason"]
 
 
 def test_dos_severe_is_permanent_at_first_offence(run_scenario):

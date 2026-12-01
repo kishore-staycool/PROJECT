@@ -1,4 +1,4 @@
-"""Task 3 / Problem 2: permanent tiers, offence persistence, app wiring, e-mail text."""
+"""Escalation ladder (task 4), permanent blocks (task 3): offences, persistence, app wiring, e-mail."""
 from __future__ import annotations
 
 import time
@@ -39,9 +39,10 @@ def ev(*args, **kw):
     return d
 
 
-def test_first_dos_offence_is_temporary():
+def test_first_dos_offence_is_step_1():
     d = evaluate(risk(), det(), now=0, context={"active_block": False})
     assert d.action is A.BLOCK and d.duration_seconds == 3600 and not d.permanent
+    assert d.reason == "DoS (ATTACK): 1st offence, step 1/5 -- block 1 h" and not d.escalated
 
 
 @pytest.mark.parametrize("engine_score, fusion, expected", [(95.0, 0.5, 95), (60.0, 0.97, 97)])
@@ -51,26 +52,32 @@ def test_severe_dos_is_permanent(engine_score, fusion, expected):
     assert d.reason.startswith(f"Severe DoS: risk {expected}")
 
 
-def test_repeat_offender_second_dos_within_24h_is_permanent():
-    # first flood: many packets, one offence, temporary
+def test_second_dos_offence_is_step_2():
+    # first flood: many packets, one offence, step 1
     for t in range(0, 100, 5):
-        assert not ev(risk(), det(), now=t, context={}).permanent
+        d = ev(risk(), det(), now=t, context={})
+        assert d.duration_seconds == 3600 and not d.permanent
     # a second flood after a quiet gap (> 120 s), even while still blocked
     d = ev(risk(), det(), now=300, context={"active_block": True})
-    assert d.permanent and d.reason.startswith("Repeat offender: 2nd DoS in 24 h")
-    assert ev(risk(), det(), now=305, context={}).permanent
+    assert d.duration_seconds == 7200 and not d.permanent and d.escalated
+    assert "2nd offence, step 2/5 -- block 2 h" in d.reason
+    assert ev(risk(), det(), now=305, context={}).duration_seconds == 7200
     assert len(policy_engine.offence_log) == 1  # one source tracked
     assert policy_engine.offence_log.count("DoS", SRC, now=305, window=86400) == 2
 
 
 def test_continuous_flood_is_one_offence():
     for t in range(0, 3600, 60):  # an hour, never quiet for 120 s
-        assert not ev(risk(), det(), now=t, context={}).permanent
+        assert ev(risk(), det(), now=t, context={}).duration_seconds == 3600
 
 
-def test_offence_outside_window_does_not_count():
+def test_offence_after_reset_period_restarts_ladder():
     ev(risk(), det(), now=0, context={})
-    assert not ev(risk(), det(), now=86400 + 1, context={}).permanent
+    reset = policy_engine.PERMANENT_TIERS["reset_seconds"]
+    assert reset == 30 * 86400
+    assert ev(risk(), det(), now=reset - 10, context={}).duration_seconds == 7200  # within 30 days: step 2
+    d = ev(risk(), det(), now=2 * reset + 60, context={})  # 30+ days with no offence
+    assert d.duration_seconds == 3600 and "step 1/5" in d.reason
 
 
 def test_ddos_is_never_permanent():
@@ -86,16 +93,21 @@ def test_multi_source_flood_disables_permanent():
     assert not d.permanent and d.duration_seconds == 3600
 
 
-def test_bruteforce_repeat_offender_permanent_and_switchable(monkeypatch):
-    policy_engine.record_offence("BruteForce", SRC, now=0)
-    d = evaluate(risk(), det("BruteForce"), now=7200, context={})
-    assert d.permanent and "2nd BruteForce" in d.reason
+def test_bruteforce_follows_the_ladder_and_severe_never_skips_it():
     # severe risk alone never makes BruteForce permanent
-    policy_engine.reset_escalation()
     assert not evaluate(risk(99.0), det("BruteForce", fusion=0.97), now=0, context={}).permanent
-    monkeypatch.setitem(policy_engine.RESPONSE_MATRIX["bruteforce"]["permanent"], "repeat", False)
-    policy_engine.record_offence("BruteForce", SRC, now=0)
-    assert not evaluate(risk(), det("BruteForce"), now=7200, context={}).permanent
+    policy_engine.reset_escalation()
+    decisions = [ev(risk(), det("BruteForce"), now=i * 1000, context={}) for i in range(6)]
+    assert [d.duration_seconds for d in decisions] == [3600, 7200, 21600, 86400, 0, 0]
+    assert [d.permanent for d in decisions] == [False] * 4 + [True] * 2
+    assert "5th BruteForce offence" in decisions[4].reason
+
+
+def test_dos_and_bruteforce_counters_are_independent():
+    for i in range(3):
+        ev(risk(), det("BruteForce"), now=i * 1000, context={})
+    d = ev(risk(), det("DoS"), now=5000, context={})
+    assert d.duration_seconds == 3600 and "step 1/5" in d.reason
 
 
 def test_offences_are_only_recorded_for_known_kinds():
@@ -132,14 +144,17 @@ def test_env_overrides():
             "d=N(src_ip='1.2.3.4', dst_ip='5.6.7.8', attack_type='DoS', suspected_attack_type=None,"
             " classification='ATTACK', severity='ATTACK', detected_by={'rule'}, ai_score=.2, risk_score=.5,"
             " is_legitimate_response=False);"
-            "print(p.PERMANENT_TIERS['risk_score'], p.PERMANENT_TIERS['after_repeats'],"
-            " p.RESPONSE_MATRIX['bruteforce']['permanent']['repeat'], p.PERMANENT_TIERS['offence_gap_seconds'],"
-            " p.evaluate(risk, d, now=0, context={}).permanent)")
-    env = dict(os.environ, IDPS_PERMANENT_RISK_SCORE="80", IDPS_PERMANENT_BRUTEFORCE="false",
-               IDPS_PERMANENT_AFTER_REPEATS="3", IDPS_OFFENCE_GAP_SECONDS="30", IDPS_FIREWALL_DB="")
+            "print(p.PERMANENT_TIERS['risk_score'], p.PERMANENT_TIERS['offence_gap_seconds'],"
+            " p.PERMANENT_TIERS['reset_seconds'], *p.LADDERS['DoS'], *p.LADDERS['BruteForce'],"
+            " p.BLOCK_HIGH_RISK_BRUTEFORCE, p.evaluate(risk, d, now=0, context={}).permanent)")
+    env = dict(os.environ, IDPS_PERMANENT_RISK_SCORE="80", IDPS_OFFENCE_GAP_SECONDS="30",
+               IDPS_OFFENCE_RESET_SECONDS="600", IDPS_DOS_STEP1_SECONDS="60", IDPS_DOS_STEP4_SECONDS="999",
+               IDPS_BLOCK_BRUTEFORCE_SECONDS="120", IDPS_BRUTEFORCE_STEP2_SECONDS="240",
+               IDPS_BLOCK_HIGH_RISK_BRUTEFORCE="false", IDPS_FIREWALL_DB="")
     repo = Path(__file__).resolve().parent.parent
     out = sp.run([sys.executable, "-c", code], cwd=repo, env=env, capture_output=True, text=True, timeout=120)
-    assert out.stdout.split() == ["80.0", "3", "False", "30.0", "True"], out.stderr[-500:]
+    assert out.stdout.split() == ["80.0", "30.0", "600.0", "60.0", "7200.0", "21600.0", "999.0",
+                                  "120.0", "240.0", "21600.0", "86400.0", "False", "True"], out.stderr[-500:]
 
 
 # --- e-mail text -------------------------------------------------------------
@@ -192,27 +207,56 @@ def _real_detection(**kw):
     return DetectionResult(**base)
 
 
-def test_app_second_dos_episode_becomes_permanent(app_env, monkeypatch):
+def test_app_second_dos_episode_is_step_2_even_after_manual_unblock(app_env, monkeypatch):
     det1 = _real_detection()
     clock = {"t": time.time()}
     # only the policy's clock moves (the firewall and incidents keep real time)
     monkeypatch.setattr(policy_engine, "time", SimpleNamespace(time=lambda: clock["t"], sleep=time.sleep))
     inc1, _ = app_env.incidents.ingest_detection(source_ip=SRC, attack_type="DoS", destination_ip="192.168.56.1",
                                                  protocol=6, destination_port=80, severity="HIGH")
-    for _ in range(5):  # one flood: one offence, temporary
+    for _ in range(5):  # one flood: one offence, step 1
         policy, fw = _respond(app_env, det1, inc1)
     got = app_env.incidents.get(inc1.incident_id)
     assert not policy.permanent and got["permanent"] is False
     assert got["blocked_at"] and got["expires_at"] and 3500 < got["remaining_seconds"] <= 3600
-    assert app_env.fw.unblock_ip(SRC).status.value == "UNBLOCKED"  # first block over
+    # the operator ends the block early: the offence still counts
+    assert app_env.fw.unblock_ip(SRC).status.value == "UNBLOCKED"
     clock["t"] += 300  # the source floods again after 5 quiet minutes
     policy, fw = _respond(app_env, det1, inc1)
-    assert policy.permanent and fw.permanent
+    assert not policy.permanent and policy.duration_seconds == 7200 and fw.applied
     got = app_env.incidents.get(inc1.incident_id)
-    assert got["permanent"] is True and got["expires_at"] is None and got["remaining_seconds"] is None
-    assert got["block_reason"].startswith("Repeat offender: 2nd DoS in 24 h")
+    assert 7100 < got["remaining_seconds"] <= 7200 and "step 2/5" in got["block_reason"]
     (block,) = [b for b in app_env.fw.list_blocks() if b["active"]]
-    assert block["permanent"] and block["expires_at"] is None
+    assert block["duration_seconds"] == 7200 and not block["permanent"]
+
+
+def test_app_fifth_offence_is_permanent(app_env, monkeypatch):
+    clock = {"t": time.time()}
+    monkeypatch.setattr(policy_engine, "time", SimpleNamespace(time=lambda: clock["t"], sleep=time.sleep))
+    for i in range(4):
+        policy_engine.record_offence("DoS", SRC, now=clock["t"] - 40000 + i * 10000)
+    inc, _ = app_env.incidents.ingest_detection(source_ip=SRC, attack_type="DoS", destination_ip="192.168.56.1",
+                                                protocol=6, destination_port=80, severity="HIGH")
+    policy, fw = _respond(app_env, _real_detection(), inc)
+    assert policy.permanent and fw.permanent
+    got = app_env.incidents.get(inc.incident_id)
+    assert got["permanent"] is True and got["expires_at"] is None and got["remaining_seconds"] is None
+    assert got["block_reason"].startswith("Repeat offender: 5th DoS offence")
+
+
+def test_running_block_steps_up_in_place(tmp_path):
+    from firewall import FirewallManager
+
+    fw = FirewallManager(mode="dry_run", db_path=str(tmp_path / "s.db"), local_ips=lambda: set(),
+                         system_ips=lambda: set())
+    first = fw.block_ip("203.0.113.5", 3600, "step 1")
+    same = fw.block_ip("203.0.113.5", 3600, "step 1")
+    assert first.new and not same.new and not same.upgraded
+    second = fw.block_ip("203.0.113.5", 7200, "step 2")
+    assert second.upgraded and second.block_id == first.block_id
+    (block,) = [b for b in fw.list_blocks() if b["active"]]
+    assert block["duration_seconds"] == 7200 and block["reason"] == "step 2"
+    fw.shutdown(timeout=1)
 
 
 def test_app_flood_from_many_sources_is_never_permanent(app_env):

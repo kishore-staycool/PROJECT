@@ -10,13 +10,18 @@ lock and capped in size. Each call to ``evaluate`` counts as one event; the
 caller decides what an event is (app.py calls it once per new detect.py alert
 for reconnaissance and HIGH_RISK detections, and per packet for ATTACKs).
 
-Permanent tier (task 3): see ``PERMANENT_TIERS``. A DoS or BruteForce ATTACK
-from a single source becomes a PERMANENT block when it is severe (risk score)
-or a repeat offence within the window. Offences (one per attack episode: a new
-one starts after ``offence_gap_seconds`` of quiet, never one per packet) are
-counted per source in ``OffenceLog``, which is locked, size-capped
-and persisted in the firewall database so it survives restarts. DDoS is never
-made permanent per source (spoofed sources would permanently block innocents).
+Escalation ladder (task 4): DoS and BruteForce share ONE mechanism, keyed
+per (source IP, attack family). Each offence of a family moves the source one
+step up ``LADDERS`` (1 h, 2 h, 6 h, 1 day, then PERMANENT). An offence is one
+attack episode: a new one starts after ``offence_gap_seconds`` of quiet, never
+one per packet. Offences are counted in ``OffenceLog`` (locked, size-capped,
+persisted in the firewall database so it survives restarts). A source with no
+offence of that family for ``reset_seconds`` (30 days) starts again at step 1.
+A manual unblock never removes an offence. A severe DoS (risk score >=
+``IDPS_PERMANENT_RISK_SCORE``) jumps straight to PERMANENT. DDoS never enters
+the ladder and is never made permanent per source (spoofed sources would
+permanently block innocents); nor is a source shielded by the multi-source
+spoofing guard (temporary step-1 block, ladder not advanced).
 
 The policy never changes what detect.py or risk_engine.py produce.
 """
@@ -69,20 +74,42 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Permanent tier (task 3). "Severe" uses the higher of risk_engine's score and
-# detect.py's own fusion score (0-100): risk_engine caps at 94 for the default
-# MEDIUM asset criticality, so a 95 threshold would otherwise never fire.
+# Escalation ladder (task 4) + severe-DoS override. "Severe" uses the higher of
+# risk_engine's score and detect.py's own fusion score (0-100): risk_engine
+# caps at 94 for the default MEDIUM asset criticality, so a 95 threshold would
+# otherwise never fire.
 # ---------------------------------------------------------------------------
 PERMANENT_TIERS: dict[str, Any] = {
     "risk_score": _env_seconds("IDPS_PERMANENT_RISK_SCORE", 95.0),
-    "after_repeats": max(1, int(_env_seconds("IDPS_PERMANENT_AFTER_REPEATS", 2))),
-    "window_seconds": _env_seconds("IDPS_PERMANENT_WINDOW_SECONDS", 86400.0),
-    "bruteforce": _env_bool("IDPS_PERMANENT_BRUTEFORCE", True),
     # A new offence starts when the source attacks again after this much quiet
     # (same as detect.py's alert event gap). Packets keep reaching the sniffer
     # while a source is blocked, so "blocked or not" cannot delimit offences.
     "offence_gap_seconds": _env_seconds("IDPS_OFFENCE_GAP_SECONDS", 120.0),
+    # No offence of a family for this long: the source's ladder restarts at step 1.
+    "reset_seconds": _env_seconds("IDPS_OFFENCE_RESET_SECONDS", 30 * 86400.0),
 }
+
+_LADDER_DEFAULTS = (3600.0, 7200.0, 21600.0, 86400.0)  # then PERMANENT (step 5)
+
+
+def _ladder(prefix: str, legacy_step1: str) -> list[float]:
+    """Steps 1-4 in seconds; step 5+ is PERMANENT. ``legacy_step1`` (the task 2
+    single-duration variable) still sets step 1 when the new one is unset."""
+    steps = []
+    for i, default in enumerate(_LADDER_DEFAULTS, start=1):
+        if i == 1 and os.getenv(f"{prefix}_STEP1_SECONDS") is None:
+            default = _env_seconds(legacy_step1, default)
+        steps.append(_env_seconds(f"{prefix}_STEP{i}_SECONDS", default))
+    return steps
+
+
+LADDERS: dict[str, list[float]] = {
+    "DoS": _ladder("IDPS_DOS", "IDPS_BLOCK_DOS_SECONDS"),
+    "BruteForce": _ladder("IDPS_BRUTEFORCE", "IDPS_BLOCK_BRUTEFORCE_SECONDS"),
+}
+PERMANENT_STEP = len(_LADDER_DEFAULTS) + 1
+# false: a HIGH_RISK (metadata-only) BruteForce goes back to alert-only + escalation
+BLOCK_HIGH_RISK_BRUTEFORCE = _env_bool("IDPS_BLOCK_HIGH_RISK_BRUTEFORCE", True)
 
 
 # ---------------------------------------------------------------------------
@@ -112,9 +139,9 @@ RESPONSE_MATRIX: dict[str, dict[str, Any]] = {
         "describe": "DoS (ATTACK)",
         "attack_types": {"DoS"}, "classification": "ATTACK",
         "action": PolicyActionType.BLOCK,
-        "seconds": _env_seconds("IDPS_BLOCK_DOS_SECONDS", 3600.0),
-        # severe (risk) or repeat offender -> PERMANENT
-        "permanent": {"severe": True, "repeat": True},
+        "seconds": LADDERS["DoS"][0],
+        # escalation ladder; a severe DoS (risk score) jumps to PERMANENT
+        "ladder": "DoS", "severe": True,
     },
     "ddos": {
         "describe": "DDoS (ATTACK): each offending source, subject to the rule cap",
@@ -126,14 +153,18 @@ RESPONSE_MATRIX: dict[str, dict[str, Any]] = {
         "describe": "BruteForce (ATTACK)",
         "attack_types": {"BruteForce"}, "classification": "ATTACK",
         "action": PolicyActionType.BLOCK,
-        "seconds": _env_seconds("IDPS_BLOCK_BRUTEFORCE_SECONDS", 3600.0),
-        # repeat offender -> PERMANENT (IDPS_PERMANENT_BRUTEFORCE)
-        "permanent": {"severe": False, "repeat": PERMANENT_TIERS["bruteforce"]},
+        "seconds": LADDERS["BruteForce"][0],
+        "ladder": "BruteForce", "severe": False,
     },
     "bruteforce_high_risk": {
         "describe": "BruteForce HIGH_RISK (metadata-only, capped at 0.72)",
         "attack_types": {"BruteForce"}, "classification": "HIGH_RISK",
-        "action": PolicyActionType.NOTIFY,
+        "action": PolicyActionType.BLOCK,
+        "seconds": LADDERS["BruteForce"][0],
+        # the same ladder and counter as BruteForce ATTACK (task 4) ...
+        "ladder": "BruteForce", "severe": False,
+        # ... unless IDPS_BLOCK_HIGH_RISK_BRUTEFORCE=false: alert, block on the 2nd event in 10 min
+        "fallback_action": PolicyActionType.NOTIFY,
         "escalate": {
             "count": 2, "window_seconds": 600.0, "action": PolicyActionType.TEMP_BLOCK,
             "seconds": _env_seconds("IDPS_BLOCK_BRUTEFORCE_ESCALATED_SECONDS", 900.0),
@@ -291,10 +322,11 @@ class OffenceLog:
             with self._connect() as conn:
                 conn.execute(_OFFENCE_TABLE_SQL)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_offences_ts ON policy_offences(ts)")
-                keep = now - 7 * PERMANENT_TIERS["window_seconds"]
+                # reaching step 5 needs at most 4 earlier offences, each <= reset apart
+                keep = now - PERMANENT_STEP * PERMANENT_TIERS["reset_seconds"]
                 conn.execute("DELETE FROM policy_offences WHERE ts < ?", (keep,))
                 rows = conn.execute("SELECT kind, ip, ts FROM policy_offences WHERE ts >= ? ORDER BY ts",
-                                    (now - PERMANENT_TIERS["window_seconds"],)).fetchall()
+                                    (keep,)).fetchall()
             for kind, ip, ts in rows:
                 self._append(kind, ip, ts)
         except (sqlite3.Error, OSError):
@@ -329,6 +361,19 @@ class OffenceLog:
             self._ensure_loaded(now)
             events = self._events.get((str(kind), str(ip)))
             return sum(1 for ts in events if now - ts <= window) if events else 0
+
+    def chain_length(self, kind: str, ip: str, now: float, reset: float) -> int:
+        """Offences in the current run for (kind, ip): consecutive offences with
+        no gap longer than ``reset``, the newest no more than ``reset`` ago."""
+        with self._lock:
+            self._ensure_loaded(now)
+            events = self._events.get((str(kind), str(ip)))
+            n, later = 0, now
+            for ts in reversed(events or ()):
+                if later - ts > reset:
+                    break
+                n, later = n + 1, ts
+            return n
 
     def record(self, kind: str, ip: str, now: float) -> None:
         with self._lock:
@@ -410,7 +455,8 @@ def _new_offence(kind: str, ip: str, now: float) -> bool:
 
 
 def record_offence(kind: str, ip: str, now: Optional[float] = None) -> None:
-    """Called by app.py once per NEW block of a DoS / BruteForce source."""
+    """Called by app.py once per NEW offence of a DoS / BruteForce source, after its block
+    was applied. Unblocking never removes an offence."""
     if kind in OFFENCE_KINDS and ip:
         offence_log.record(kind, ip, time.time() if now is None else float(now))
 
@@ -419,27 +465,41 @@ def _ordinal(n: int) -> str:
     return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
 
 
-def _permanent_reason(rule: str, attack_type: str, src_ip: Optional[str], risk: RiskAssessment, detection,
-                      now: float, context: dict) -> Optional[str]:
-    """Why this block must be PERMANENT, or None for the row's temporary block."""
-    tier = RESPONSE_MATRIX[rule].get("permanent") or {}
+def _duration_text(seconds: float) -> str:
+    if seconds % 86400 == 0:
+        days = int(seconds // 86400)
+        return f"{days} day" + ("s" if days != 1 else "")
+    if seconds % 3600 == 0:
+        return f"{int(seconds // 3600)} h"
+    if seconds >= 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds:.0f} s"
+
+
+def _ladder_step(rule: str, src_ip: Optional[str], risk: RiskAssessment, detection, now: float,
+                 context: dict) -> tuple[float, bool, str, int]:
+    """(seconds, permanent, reason, step) for a DoS / BruteForce block on the ladder."""
+    row = RESPONSE_MATRIX[rule]
+    family = row["ladder"]
+    steps = LADDERS[family]
     if not src_ip or context.get("multi_source_flood"):
-        return None  # several sources hit this target: per-source permanent blocks are unsafe
-    window = PERMANENT_TIERS["window_seconds"]
-    prior = offence_log.count(attack_type, src_ip, now, window)
-    new = _new_offence(attack_type, src_ip, now)
+        # several sources hit this target: spoofable, so temporary and the ladder stays put
+        return steps[0], False, (f"{row['describe']}: multi-source flood, temporary block "
+                                 f"{_duration_text(steps[0])} (escalation ladder not advanced)"), 1
+    prior = offence_log.chain_length(family, src_ip, now, PERMANENT_TIERS["reset_seconds"])
+    new = _new_offence(family, src_ip, now)
     context["new_offence"] = new  # recorded by app.py only if the block is applied
-    n = prior + 1 if new else prior
-    if tier.get("severe"):
+    n = max(1, prior + 1 if new else prior)
+    if row.get("severe"):
         score = max(float(risk.risk_score or 0.0), float(getattr(detection, "risk_score", 0.0) or 0.0) * 100.0)
         if score >= PERMANENT_TIERS["risk_score"]:
-            return f"Severe {attack_type}: risk {score:.0f}"
-    if tier.get("repeat"):
-        if n >= PERMANENT_TIERS["after_repeats"]:
-            hours = window / 3600
-            span = f"{hours:.0f} h" if hours >= 1 else f"{window / 60:.0f} min"
-            return f"Repeat offender: {_ordinal(n)} {attack_type} in {span}"
-    return None
+            return 0.0, True, f"Severe {family}: risk {score:.0f} >= {PERMANENT_TIERS['risk_score']:.0f}", n
+    if n >= PERMANENT_STEP:
+        return 0.0, True, (f"Repeat offender: {_ordinal(n)} {family} offence "
+                           f"(step {PERMANENT_STEP}/{PERMANENT_STEP})"), n
+    seconds = steps[n - 1]
+    return seconds, False, (f"{row['describe']}: {_ordinal(n)} offence, step {n}/{PERMANENT_STEP} "
+                            f"-- block {_duration_text(seconds)}"), n
 
 
 def _classification(detection) -> str:
@@ -477,7 +537,8 @@ def evaluate(
     """Decide the response for one detection event (see RESPONSE_MATRIX).
 
     ``context`` (from app.py): ``active_block`` -- the source is blocked right
-    now; ``multi_source_flood`` -- a DDoS was seen against this target recently.
+    now; ``multi_source_flood`` -- several sources were blocked for flooding
+    this target recently (spoofing guard).
     """
     if risk is None:
         return None
@@ -519,7 +580,7 @@ def evaluate(
             return decide(rule, esc["action"], esc["seconds"],
                           f"{row['describe']}: {count} events from {src_ip} within {window_min} min "
                           f"(>= {esc['count']}) -- temporary block", escalated=True)
-        return decide(rule, row["action"], 0,
+        return decide(rule, row.get("fallback_action", row["action"]), 0,
                       f"{row['describe']}: alert ({count}/{esc['count']} events within {window_min} min)")
 
     if detection is not None and getattr(detection, "is_legitimate_response", False):
@@ -534,6 +595,11 @@ def evaluate(
             continue
         if "classification" in row and row["classification"] != classification:
             continue
+        if "ladder" in row and (rule != "bruteforce_high_risk" or BLOCK_HIGH_RISK_BRUTEFORCE):
+            seconds, permanent, why, step = _ladder_step(rule, src_ip, risk, detection, now, context)
+            if permanent:
+                return decide(rule, row["action"], 0, f"{why} -- permanent block", escalated=True, permanent=True)
+            return decide(rule, row["action"], seconds, why, escalated=step > 1)
         if "escalate" in row:
             return escalating(rule)
         if "corroborated_block" in row:
@@ -547,10 +613,6 @@ def evaluate(
             why = (f"AI confidence {ai:.2f} < {gate['min_ai_confidence']:.2f}" if ai < gate["min_ai_confidence"]
                    else "no non-AI source agrees")
             return decide(rule, row["action"], 0, f"{attack_type}: alert only ({why})")
-        if "permanent" in row:
-            why = _permanent_reason(rule, attack_type, src_ip, risk, detection, now, context)
-            if why:
-                return decide(rule, row["action"], 0, f"{why} -- permanent block", escalated=True, permanent=True)
         minutes = int(row["seconds"] // 60)
         return decide(rule, row["action"], row["seconds"], f"{row['describe']} confirmed -- block {minutes} min")
 

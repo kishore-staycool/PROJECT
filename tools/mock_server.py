@@ -341,6 +341,8 @@ def build_app(pps: float, scenario: str | None, firewall_mode: str, not_admin: b
     def make_sniffer(interface=None):
         sniffer = FakeSniffer(interface, pps=pps, scenario=scenario)
         sniffer.actions["switch-to-enforce"] = switch_to_enforce
+        sniffer.actions["unblock-attacker"] = lambda: app_module.firewall_manager.unblock_ip(
+            attack_scenarios.ATTACKER)
         return sniffer
 
     app_module.ids_app.sniffer_factory = make_sniffer
