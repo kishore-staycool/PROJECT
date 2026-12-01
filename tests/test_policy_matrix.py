@@ -155,10 +155,11 @@ def test_tracker_is_capped():
     assert len(tracker) == 5
 
 
-def test_durations_are_env_overridable(monkeypatch):
+def test_durations_are_env_overridable(monkeypatch, tmp_path):
     import importlib
 
     monkeypatch.setenv("IDPS_BLOCK_DOS_SECONDS", "120")
+    monkeypatch.setenv("IDPS_FIREWALL_DB", str(tmp_path / "isolated.db"))  # no offences from other tests
     reloaded = importlib.reload(policy_engine)
     try:
         assert reloaded.evaluate(risk(), det("DoS"), now=0).duration_seconds == 120

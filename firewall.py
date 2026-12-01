@@ -412,6 +412,7 @@ class FirewallManager:
         allowlist: str | Iterable[str] | None = None,
         cleanup_on_exit: bool | None = None,
         keep_permanent_on_exit: bool | None = None,
+        max_permanent: int | None = None,
         runner: Callable[[list[str]], tuple[bool, str, str]] | None = None,
         is_elevated: Callable[[], bool] | None = None,
         local_ips: Callable[[], Iterable[str]] | None = None,
@@ -431,6 +432,10 @@ class FirewallManager:
             self.mode_source = "default"
         self.db_path = db_path if db_path is not None else os.getenv("IDPS_FIREWALL_DB", "data/firewall.db")
         self.max_rules = max_rules if max_rules is not None else _env_int("IDPS_FIREWALL_MAX_RULES", 100)
+        # Permanent rules never expire: bound them separately so (spoofed or
+        # manual) permanent blocks can never fill the whole rule cap.
+        self.max_permanent = (max_permanent if max_permanent is not None
+                              else _env_int("IDPS_FIREWALL_MAX_PERMANENT", max(1, self.max_rules // 4)))
         if allowlist is None:
             allowlist = os.getenv("IDPS_FIREWALL_ALLOWLIST", "")
         if not isinstance(allowlist, str):
@@ -596,7 +601,7 @@ class FirewallManager:
     def block_ip(self, ip: str, duration_seconds, reason: str = "",
                  incident_id: str | None = None, attack_type: str | None = None, *,
                  protected_ip: str | None = None, created_by: str | None = None,
-                 permanent: bool = False) -> BlockResult:
+                 permanent: bool = False, fallback_seconds: float = 3600.0) -> BlockResult:
         """Block ``ip`` inbound for ``duration_seconds`` (0 or "permanent" = permanent).
 
         Never raises, never waits on netsh. Permanent blocks go through every
@@ -604,6 +609,10 @@ class FirewallManager:
         """
         try:
             permanent = bool(permanent) or is_permanent_duration(duration_seconds)
+            if permanent and self._permanent_cap_reached(ip):
+                logger.warning("Permanent-rule cap %d reached: temporary block for %s", self.max_permanent, ip)
+                reason = f"{reason} [permanent cap {self.max_permanent} reached: temporary block]"
+                permanent, duration_seconds = False, fallback_seconds
             return self._block_ip(ip, 0 if permanent else duration_seconds, reason, incident_id, attack_type,
                                   protected_ip, created_by, permanent)
         except Exception as exc:  # firewall errors must never break packet processing
@@ -765,6 +774,18 @@ class FirewallManager:
             items = sorted(items, key=lambda r: r.updated_at or r.created_at, reverse=True)
             return [r.to_dict(now) for r in items]
 
+    def _permanent_cap_reached(self, ip: str) -> bool:
+        with self._lock:
+            record = self._active.get(canonical_ip(ip) or ip)
+            if record is not None and record.permanent:
+                return False  # already permanent: nothing new
+            return sum(1 for r in self._active.values() if r.permanent) >= self.max_permanent
+
+    def permanent_count(self, created_by: str | None = None) -> int:
+        with self._lock:
+            return sum(1 for r in self._active.values()
+                       if r.permanent and (created_by is None or r.created_by == str(created_by)))
+
     def is_active(self, ip: str | None) -> bool:
         """True while ``ip`` holds an active (or pending / dry-run) block."""
         if not ip:
@@ -787,6 +808,8 @@ class FirewallManager:
             "cap": self.max_rules,
             "cleanup_on_exit": self.cleanup_on_exit,
             "keep_permanent_on_exit": self.keep_permanent_on_exit,
+            "max_permanent": self.max_permanent,
+            "active_permanent": sum(1 for r in list(self._active.values()) if r.permanent),
             "allowlist": [str(n) for n in self.allowlist],
             "queue_depth": self._queue.qsize(),
             "worker_alive": bool(self._worker and self._worker.is_alive()),

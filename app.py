@@ -985,6 +985,12 @@ def api_risk_history():
 def _block_visible_to_user(block: dict, protected_ips, user_id) -> bool:
     if block.get("created_by") is not None:
         return str(block["created_by"]) == str(user_id)
+    owner_ip = block.get("protected_ip")
+    if not owner_ip or owner_ip not in ids_app.endpoint_registry.active_protected_ips():
+        # orphan: its endpoint is gone; any signed-in user may see and remove it
+        incident = incident_manager.get(block["incident_id"]) if block.get("incident_id") else None
+        if incident is None or not incident.get("protected_ip"):
+            return True
     if block.get("protected_ip") in protected_ips:
         return True
     incident = incident_manager.get(block["incident_id"]) if block.get("incident_id") else None
@@ -1114,6 +1120,7 @@ def _api_firewall_unblock():
 MANUAL_BLOCK_MAX_MINUTES = 24 * 60
 # Manual blocks share the global rule cap with automatic ones: bound each user.
 MANUAL_BLOCK_QUOTA = 10
+MANUAL_PERMANENT_QUOTA = 3  # within the global IDPS_FIREWALL_MAX_PERMANENT sub-cap
 manual_block_limiter = SlidingWindowLimiter(limit=20, window_seconds=600)
 
 
@@ -1153,6 +1160,8 @@ def _api_firewall_block():
     ):
         return jsonify(error="this IP is already blocked by another rule"), 409
     own_active = sum(1 for b in blocks if b["active"] and str(b.get("created_by")) == str(user_id))
+    if permanent and firewall_manager.permanent_count(created_by=user_id) >= MANUAL_PERMANENT_QUOTA:
+        return jsonify(error=f"manual permanent block quota reached ({MANUAL_PERMANENT_QUOTA} per user)"), 409
     if own_active >= MANUAL_BLOCK_QUOTA and not any(b["ip"] == ip and b["active"] for b in blocks):
         return jsonify(error=f"manual block quota reached ({MANUAL_BLOCK_QUOTA} active per user)"), 409
     result = firewall_manager.block_ip(
@@ -1929,11 +1938,15 @@ class AIIDPSApplication:
             fw = firewall_manager.block_ip(
                 policy.src_ip, policy.duration_seconds, policy.reason,
                 incident_id=incident_id, attack_type=policy.attack_type, protected_ip=protected_ip,
-                permanent=policy.permanent,
+                permanent=policy.permanent, fallback_seconds=policy.temporary_seconds or 3600.0,
             )
             firewall_status = fw.status.value
-            if fw.new and not fw.upgraded and fw.applied and policy.classification == "ATTACK":
+            if policy.classification == "ATTACK":
+                # every source the policy wanted to block for flooding (spoofing guard)
                 self.note_flood_source(detection, policy.attack_type)
+            if policy.new_offence and fw.applied:
+                # one offence per attack episode, only when the block was applied
+                policy_engine.record_offence(policy.attack_type, policy.src_ip)
         elif policy.src_ip in firewall_manager.active_ips():
             firewall_status = None  # still blocked by an earlier decision: keep that state
         else:
@@ -1955,6 +1968,7 @@ class AIIDPSApplication:
             blocked_at=fw.blocked_at if fw is not None and fw.applied else None,
             block_permanent=bool(fw is not None and fw.applied and fw.permanent),
             block_reason=policy.reason if fw is not None and fw.applied else None,
+            new_block=bool(fw is not None and fw.applied and (fw.new or fw.upgraded)),
         )
         incident_dict = incident_manager.get(incident_id) or incident.to_dict()
         record_dashboard_incident(incident_dict)
@@ -2294,13 +2308,17 @@ class AIIDPSApplication:
         except Exception as exc:
             self.record_processing_failure(exc)
 
-    MULTI_SOURCE_WINDOW_SECONDS = 600.0
+    MULTI_SOURCE_WINDOW_SECONDS = 3600.0
     MULTI_SOURCE_MIN_SOURCES = 3
 
     def note_flood_source(self, detection, attack_type):
         """Remember which sources were blocked for flooding which target."""
         target = getattr(detection, "dst_ip", None)
-        if not target or attack_type not in ("DoS", "DDoS"):
+        # Only single-source flood verdicts count: spoofed floods appear as many
+        # DoS sources. DDoS-labelled sources are never permanent anyway, and
+        # benign hosts briefly labelled DDoS during a flood must not shield the
+        # real attacker.
+        if not target or attack_type != "DoS":
             return
         now = time.time()
         with self.metrics_lock:
@@ -2438,6 +2456,9 @@ firewall_manager.add_listener(on_firewall_change)
 
 def start_background_services():
     """Incident lifecycle timer + firewall worker (reconciles persisted blocks)."""
+    from policy_engine import offence_log
+
+    offence_log.preload()  # repeat-offender history, before the first packet
     for path in unloaded_dotenv_files():
         logger.warning(
             "A .env file exists at %s but was not loaded (CHIPI was started from %s; loaded: %s). "

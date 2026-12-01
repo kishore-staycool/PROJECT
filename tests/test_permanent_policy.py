@@ -31,6 +31,14 @@ def det(attack="DoS", fusion=0.80, src=SRC):
                            risk_score=fusion, is_legitimate_response=False)
 
 
+def ev(*args, **kw):
+    """evaluate() + what app.py does after an applied block: record a new offence."""
+    d = evaluate(*args, **kw)
+    if d is not None and d.new_offence:
+        policy_engine.record_offence(d.attack_type, d.src_ip, now=kw.get("now"))
+    return d
+
+
 def test_first_dos_offence_is_temporary():
     d = evaluate(risk(), det(), now=0, context={"active_block": False})
     assert d.action is A.BLOCK and d.duration_seconds == 3600 and not d.permanent
@@ -46,23 +54,23 @@ def test_severe_dos_is_permanent(engine_score, fusion, expected):
 def test_repeat_offender_second_dos_within_24h_is_permanent():
     # first flood: many packets, one offence, temporary
     for t in range(0, 100, 5):
-        assert not evaluate(risk(), det(), now=t, context={}).permanent
+        assert not ev(risk(), det(), now=t, context={}).permanent
     # a second flood after a quiet gap (> 120 s), even while still blocked
-    d = evaluate(risk(), det(), now=300, context={"active_block": True})
+    d = ev(risk(), det(), now=300, context={"active_block": True})
     assert d.permanent and d.reason.startswith("Repeat offender: 2nd DoS in 24 h")
-    assert evaluate(risk(), det(), now=305, context={}).permanent
+    assert ev(risk(), det(), now=305, context={}).permanent
     assert len(policy_engine.offence_log) == 1  # one source tracked
     assert policy_engine.offence_log.count("DoS", SRC, now=305, window=86400) == 2
 
 
 def test_continuous_flood_is_one_offence():
     for t in range(0, 3600, 60):  # an hour, never quiet for 120 s
-        assert not evaluate(risk(), det(), now=t, context={}).permanent
+        assert not ev(risk(), det(), now=t, context={}).permanent
 
 
 def test_offence_outside_window_does_not_count():
-    evaluate(risk(), det(), now=0, context={})
-    assert not evaluate(risk(), det(), now=86400 + 1, context={}).permanent
+    ev(risk(), det(), now=0, context={})
+    assert not ev(risk(), det(), now=86400 + 1, context={}).permanent
 
 
 def test_ddos_is_never_permanent():
@@ -228,3 +236,35 @@ def test_app_manual_permanent_block_api(monkeypatch, app_env):
     assert client.post("/api/firewall/unblock", json={"ip": "203.0.113.77"}).get_json()["result"]["status"] \
         == "UNBLOCKED"
     time.sleep(0.01)
+
+
+def test_offence_not_recorded_when_block_not_applied():
+    """A refused block (protected / cap / not admin) is not an offence."""
+    d = evaluate(risk(), det(), now=0, context={})
+    assert d.new_offence  # app.py would record it only if fw.applied
+    d2 = evaluate(risk(), det(), now=300, context={})
+    assert not d2.permanent  # nothing was recorded for the first flood
+
+
+def test_restart_mid_attack_is_the_same_offence(tmp_path, monkeypatch):
+    log = OffenceLog(db_path=str(tmp_path / "fw.db"))
+    log.record("DoS", SRC, now=1000.0)
+    log.flush()
+    monkeypatch.setattr(policy_engine, "offence_log", OffenceLog(db_path=str(tmp_path / "fw.db")))
+    policy_engine._last_decision.clear()  # restart: no in-memory episode state
+    d = evaluate(risk(), det(), now=1030.0, context={})  # flood still going on, 30 s later
+    assert not d.new_offence and not d.permanent
+
+
+def test_permanent_cap_falls_back_to_temporary(tmp_path):
+    from firewall import FirewallManager
+
+    fw = FirewallManager(mode="dry_run", db_path=str(tmp_path / "c.db"), local_ips=lambda: set(),
+                         system_ips=lambda: set(), max_permanent=1)
+    assert fw.block_ip("203.0.113.1", 0).permanent
+    second = fw.block_ip("203.0.113.2", 0, "Severe DoS", fallback_seconds=3600)
+    assert not second.permanent and second.status.value == "DRY_RUN"
+    (b2,) = [b for b in fw.list_blocks() if b["ip"] == "203.0.113.2"]
+    assert "permanent cap 1 reached" in b2["reason"] and b2["duration_seconds"] == 3600
+    assert fw.status()["active_permanent"] == 1 and fw.status()["max_permanent"] == 1
+    fw.shutdown(timeout=1)

@@ -183,6 +183,10 @@ class PolicyDecision:
     escalated: bool = False
     rule: Optional[str] = None
     permanent: bool = False
+    # this decision starts a new offence: app.py records it once the block is applied
+    new_offence: bool = False
+    # the row's temporary duration (fallback when the permanent-rule cap is reached)
+    temporary_seconds: float = 0.0
 
     @property
     def is_block(self) -> bool:
@@ -202,6 +206,7 @@ class PolicyDecision:
             "escalated": self.escalated,
             "rule": self.rule,
             "permanent": self.permanent,
+            "new_offence": self.new_offence,
         }
 
 
@@ -260,6 +265,7 @@ class OffenceLog:
         self._loaded = False
         self._queue: queue.Queue = queue.Queue(maxsize=1000)
         self._writer: threading.Thread | None = None
+        self._writer_lock = threading.Lock()
 
     def _path(self) -> str | None:
         return self._db_path if self._db_path is not None else os.getenv("IDPS_FIREWALL_DB", "data/firewall.db")
@@ -306,6 +312,18 @@ class OffenceLog:
         while len(self._events) > self._max:
             self._events.popitem(last=False)
 
+    def latest(self, kind: str, ip: str, now: float) -> float | None:
+        """Time of the newest persisted offence for (kind, ip), if any."""
+        with self._lock:
+            self._ensure_loaded(now)
+            events = self._events.get((str(kind), str(ip)))
+            return events[-1] if events else None
+
+    def preload(self) -> None:
+        """Load persisted offences now (app start-up) instead of on the packet thread."""
+        with self._lock:
+            self._ensure_loaded(time.time())
+
     def count(self, kind: str, ip: str, now: float, window: float) -> int:
         with self._lock:
             self._ensure_loaded(now)
@@ -319,16 +337,25 @@ class OffenceLog:
             if self._path():
                 with contextlib.suppress(queue.Full):
                     self._queue.put_nowait((str(kind), str(ip), float(now)))
-                if self._writer is None or not self._writer.is_alive():
-                    self._writer = threading.Thread(target=self._write_loop, name="offence-writer", daemon=True)
-                    self._writer.start()
+                with self._writer_lock:
+                    if self._writer is None:
+                        self._writer = threading.Thread(target=self._write_loop, name="offence-writer", daemon=True)
+                        self._writer.start()
 
     def _write_loop(self) -> None:
         while True:
             try:
                 item = self._queue.get(timeout=1)
             except queue.Empty:
-                return  # idle: exit; record() starts a new writer when needed
+                with self._writer_lock:  # no lost write: re-check under the lock record() uses
+                    if self._queue.empty():
+                        self._writer = None
+                        return
+                continue
+            self._write(item)
+
+    def _write(self, item) -> None:
+        if item:
             try:
                 Path(self._path()).parent.mkdir(parents=True, exist_ok=True)
                 with self._connect() as conn:
@@ -338,11 +365,15 @@ class OffenceLog:
                 logger.exception("Failed to persist offence %s", item)
 
     def flush(self, timeout: float = 5.0) -> None:
-        """Wait until queued offences are written (tests / shutdown)."""
+        """Write every queued offence now (tests / shutdown)."""
         deadline = time.time() + timeout
-        while not self._queue.empty() and time.time() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.05)
+        while time.time() < deadline:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._write(item)
+        time.sleep(0.05)  # let a running writer finish its current row
 
     def clear(self, reload: bool = False) -> None:
         with self._lock:
@@ -366,6 +397,11 @@ def _new_offence(kind: str, ip: str, now: float) -> bool:
     key = (str(kind), str(ip))
     with _last_decision_lock:
         last = _last_decision.get(key)
+    if last is None:
+        # After a restart (or eviction) an ongoing attack continues the newest
+        # persisted offence instead of opening a second one.
+        last = offence_log.latest(kind, ip, now)
+    with _last_decision_lock:
         _last_decision[key] = now
         _last_decision.move_to_end(key)
         while len(_last_decision) > MAX_TRACKED_SOURCES:
@@ -391,11 +427,9 @@ def _permanent_reason(rule: str, attack_type: str, src_ip: Optional[str], risk: 
         return None  # several sources hit this target: per-source permanent blocks are unsafe
     window = PERMANENT_TIERS["window_seconds"]
     prior = offence_log.count(attack_type, src_ip, now, window)
-    if _new_offence(attack_type, src_ip, now):
-        offence_log.record(attack_type, src_ip, now)  # one offence per attack episode
-        n = prior + 1
-    else:
-        n = prior
+    new = _new_offence(attack_type, src_ip, now)
+    context["new_offence"] = new  # recorded by app.py only if the block is applied
+    n = prior + 1 if new else prior
     if tier.get("severe"):
         score = max(float(risk.risk_score or 0.0), float(getattr(detection, "risk_score", 0.0) or 0.0) * 100.0)
         if score >= PERMANENT_TIERS["risk_score"]:
@@ -448,7 +482,7 @@ def evaluate(
     if risk is None:
         return None
     now = time.time() if now is None else float(now)
-    context = context or {}
+    context = dict(context or {})
     m = RESPONSE_MATRIX
     classification = _classification(detection) if detection is not None else "NORMAL"
     attack_type = _attack_type(detection) if detection is not None else None
@@ -458,7 +492,10 @@ def evaluate(
 
     def decide(rule: str, action: PolicyActionType, seconds: float, reason: str,
                escalated: bool = False, permanent: bool = False) -> PolicyDecision:
+        row_seconds = float(RESPONSE_MATRIX.get(rule, {}).get("seconds", seconds) or seconds)
         return PolicyDecision(
+            new_offence=bool(context.get("new_offence")) and action in BLOCK_ACTIONS,
+            temporary_seconds=row_seconds,
             action=action,
             duration_seconds=0.0 if permanent else float(seconds if action in BLOCK_ACTIONS else 0.0),
             reason=reason, detection_method=risk.detection_method, anomaly_score=risk.anomaly_score,

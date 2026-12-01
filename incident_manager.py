@@ -112,7 +112,7 @@ class Incident:
         data["detection_methods"] = sorted(self.detection_methods)
         # API view of the block: expires_at is null when permanent.
         live = self.firewall_status in ("BLOCKED", "DRY_RUN", "PENDING")
-        data["permanent"] = bool(self.block_permanent)
+        data["permanent"] = bool(self.block_permanent) and live
         data["expires_at"] = None if self.block_permanent else self.blocked_until
         if self.block_permanent or not live or not self.blocked_until:
             data["remaining_seconds"] = None
@@ -577,7 +577,8 @@ class IncidentManager:
                        blocked_until: float | None = None, firewall_detail: str | None = None,
                        policy_reason: str | None = None, escalated: bool | None = None,
                        classification: str | None = None, blocked_at: float | None = None,
-                       block_permanent: bool | None = None, block_reason: str | None = None) -> bool:
+                       block_permanent: bool | None = None, block_reason: str | None = None,
+                       new_block: bool = False) -> bool:
         with self._lock:
             incident = self._incidents.get(incident_id)
             if incident is None:
@@ -600,12 +601,20 @@ class IncidentManager:
                 incident.firewall_detail = str(firewall_detail) or None
             if blocked_until is not None:
                 incident.blocked_until = float(blocked_until)
-            if blocked_at is not None and incident.blocked_at is None:
-                incident.blocked_at = float(blocked_at)
-            if block_permanent:
-                incident.block_permanent = True
-            if block_reason:
-                incident.block_reason = str(block_reason)[:300]
+            if new_block:
+                # a new block replaces the previous one's times (e.g. after an unblock)
+                incident.blocked_at = float(blocked_at) if blocked_at is not None else None
+                incident.block_permanent = bool(block_permanent)
+                incident.block_reason = str(block_reason)[:300] if block_reason else None
+                if not block_permanent and blocked_until is not None:
+                    incident.blocked_until = float(blocked_until)
+            else:
+                if blocked_at is not None and incident.blocked_at is None:
+                    incident.blocked_at = float(blocked_at)
+                if block_permanent:
+                    incident.block_permanent = True
+                if block_reason:
+                    incident.block_reason = str(block_reason)[:300]
             if escalated:
                 incident.escalated = True
             if classification and incident.classification != "ATTACK":
