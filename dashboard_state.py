@@ -230,6 +230,7 @@ def record_risk_entry(*, source_ip: str, destination_ip: str, risk_score: float,
     }
     with _LOCK:
         _risk_history.append(record)
+        _add_to_series(record)
     return record
 
 
@@ -367,4 +368,145 @@ def clear_dashboard_state() -> None:
         _firewall_blocks.clear()
         _incidents.clear()
         _policies.clear()
+        _markers.clear()
+        for per_key in _risk_series.values():
+            per_key.clear()
         _reconnaissance.clear()
+
+# ---------------------------------------------------------------------------
+# Risk time series (task 3): pre-bucketed per tenant key, never rebuilt from
+# the raw history. record_risk_entry() updates one bucket per resolution.
+# ---------------------------------------------------------------------------
+RISK_RANGES: dict[str, tuple[int, int]] = {"15m": (900, 10), "1h": (3600, 60), "24h": (86400, 300)}
+_MAX_TYPES_PER_SERIES = 5
+_MAX_MARKERS = 1000
+_MAX_MARKERS_IN_RESPONSE = 80  # keeps the 24 h response well under 30 KB
+_MAX_SERIES_KEYS = 256
+
+
+class _RiskBucket:
+    __slots__ = ("max", "sum", "count", "types")
+
+    def __init__(self):
+        self.max = 0.0
+        self.sum = 0.0
+        self.count = 0
+        self.types: dict[str, int] = {}
+
+
+# range -> tenant key -> OrderedDict[bucket_start -> _RiskBucket]
+_risk_series: dict[str, dict[Any, "OrderedDict[int, _RiskBucket]"]] = {name: {} for name in RISK_RANGES}
+_markers: deque[dict[str, Any]] = deque(maxlen=_MAX_MARKERS)
+
+
+def _series_key(record: dict[str, Any]):
+    """The tenant key of a record: its protected endpoint (or destination)."""
+    return record.get("protected_ip") or record.get("destination_ip") or record.get("source_ip")
+
+
+def _key_visible(key, protected_ips: set[str] | None) -> bool:
+    return protected_ips is None or (key is not None and key in protected_ips)
+
+
+def _add_to_series(record: dict[str, Any]) -> None:
+    """Caller holds _LOCK."""
+    ts = float(record["timestamp"])
+    score = float(record["risk_score"])
+    attack = str(record.get("attack_type") or "Unknown")
+    key = _series_key(record)
+    for name, (span, step) in RISK_RANGES.items():
+        per_key = _risk_series[name]
+        buckets = per_key.get(key)
+        if buckets is None:
+            if len(per_key) >= _MAX_SERIES_KEYS:
+                per_key.pop(next(iter(per_key)))
+            buckets = per_key[key] = OrderedDict()
+        start = int(ts // step) * step
+        bucket = buckets.get(start)
+        if bucket is None:
+            bucket = buckets[start] = _RiskBucket()
+            horizon = start - span - step
+            while buckets and next(iter(buckets)) < horizon:
+                buckets.popitem(last=False)
+        bucket.max = max(bucket.max, score)
+        bucket.sum += score
+        bucket.count += 1
+        bucket.types[attack] = bucket.types.get(attack, 0) + 1
+
+
+def record_firewall_marker(kind: str, *, ip: str | None, attack_type: str | None = None,
+                           permanent: bool = False, duration_seconds: float | None = None,
+                           reason: str | None = None, protected_ip: str | None = None,
+                           timestamp: float | None = None) -> dict[str, Any]:
+    """A block / unblock / expiry event for the risk chart."""
+    marker = {
+        "t": _as_float(timestamp, _now()), "kind": str(kind), "ip": ip, "attack_type": attack_type,
+        "permanent": bool(permanent),
+        "duration_seconds": None if permanent else _as_float(duration_seconds),
+        "reason": (reason or "")[:160], "protected_ip": protected_ip,
+    }
+    with _LOCK:
+        _markers.append(marker)
+    return marker
+
+
+def get_risk_timeseries(range_name: str = "15m", protected_ips: set[str] | None = None,
+                        now: float | None = None) -> dict[str, Any]:
+    """Pre-bucketed risk series for one range, columnar and compact.
+
+    ``max``/``avg`` are None for empty buckets; ``by_type`` holds the top
+    attack types (plus "Other") per bucket; markers are blocks/unblocks/expiries.
+    """
+    if range_name not in RISK_RANGES:
+        raise ValueError(f"range must be one of {', '.join(RISK_RANGES)}")
+    span, step = RISK_RANGES[range_name]
+    protected_ips = _as_ip_set(protected_ips)
+    now = _now() if now is None else float(now)
+    n = span // step
+    last = int(now // step) * step
+    t0 = last - (n - 1) * step
+    maxes = [None] * n
+    sums = [0.0] * n
+    counts = [0] * n
+    types: list[dict[str, int]] = [dict() for _ in range(n)]
+    with _LOCK:
+        for key, buckets in _risk_series[range_name].items():
+            if not _key_visible(key, protected_ips):
+                continue
+            for start, bucket in buckets.items():
+                i = (start - t0) // step
+                if 0 <= i < n:
+                    maxes[i] = bucket.max if maxes[i] is None else max(maxes[i], bucket.max)
+                    sums[i] += bucket.sum
+                    counts[i] += bucket.count
+                    for attack, c in bucket.types.items():
+                        types[i][attack] = types[i].get(attack, 0) + c
+        markers = [dict(m) for m in _markers
+                   if m["t"] >= t0 and (protected_ips is None or m.get("protected_ip") in protected_ips)]
+    totals: dict[str, int] = {}
+    for per in types:
+        for attack, c in per.items():
+            totals[attack] = totals.get(attack, 0) + c
+    top_types = [t for t, _ in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:_MAX_TYPES_PER_SERIES]]
+    by_type = {t: [per.get(t, 0) for per in types] for t in top_types}
+    if len(totals) > len(top_types):
+        by_type["Other"] = [sum(c for a, c in per.items() if a not in top_types) for per in types]
+    top = [max(per.items(), key=lambda kv: (kv[1], kv[0]))[0] if per else None for per in types]
+    avg = [round(sums[i] / counts[i], 1) if counts[i] else None for i in range(n)]
+    peak = max((m for m in maxes if m is not None), default=None)
+    for m in markers:
+        m.pop("protected_ip", None)
+        m["reason"] = (m.get("reason") or "")[:60]
+    return {
+        "range": range_name, "step": step, "t0": t0, "n": n,
+        "max": [round(m, 1) if m is not None else None for m in maxes],
+        "avg": avg, "count": counts, "top": top, "by_type": by_type,
+        "markers": markers[-_MAX_MARKERS_IN_RESPONSE:],
+        "summary": {
+            "peak": round(peak, 1) if peak is not None else None,
+            "peak_t": t0 + maxes.index(peak) * step if peak is not None else None,
+            "detections": sum(counts),
+            "top_attack": top_types[0] if top_types else None,
+            "blocks": sum(1 for m in markers if m["kind"] == "block"),
+        },
+    }

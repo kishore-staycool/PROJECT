@@ -70,6 +70,9 @@ from dashboard_state import (
     get_dashboard_snapshot,
     get_live_traffic,
     get_risk_history,
+    get_risk_timeseries,
+    RISK_RANGES,
+    record_firewall_marker,
     record_block,
     record_detection,
     record_incident as record_dashboard_incident,
@@ -1014,6 +1017,51 @@ def _visible_blocks():
     ]
 
 
+def risk_thresholds() -> dict:
+    """Risk band boundaries, read from risk_engine (never duplicated in the UI).
+
+    risk_engine maps >= 50 to MEDIUM with a literal; HIGH and CRITICAL come
+    from IDPS_BLOCK_THRESHOLD / IDPS_CRITICAL_THRESHOLD via its module constants.
+    """
+    high = float(getattr(risk_engine, "_HIGH_THRESHOLD", 75.0))
+    critical = float(getattr(risk_engine, "_CRITICAL_THRESHOLD", 90.0))
+    medium = 50.0
+    while medium > 0 and risk_engine._risk_level_from_score(medium - 0.5) == risk_engine.RiskLevel.MEDIUM:
+        medium -= 0.5
+    return {"medium": medium, "high": high, "critical": critical}
+
+
+_TIMESERIES_CACHE_SECONDS = 2.0
+_timeseries_cache: dict = {}
+_timeseries_lock = threading.Lock()
+
+
+@app.get("/api/risk/timeseries")
+@require_auth
+def api_risk_timeseries():
+    range_name = request.args.get("range", "15m")
+    if range_name not in RISK_RANGES:
+        return jsonify(error=f"range must be one of {', '.join(RISK_RANGES)}"), 400
+    try:
+        protected_ips = frozenset(current_user_protected_ips())
+        key = (range_name, protected_ips)
+        now = time.time()
+        with _timeseries_lock:
+            cached = _timeseries_cache.get(key)
+            if cached and now - cached[0] < _TIMESERIES_CACHE_SECONDS:
+                return jsonify(cached[1])
+        payload = get_risk_timeseries(range_name, protected_ips=protected_ips, now=now)
+        payload["thresholds"] = risk_thresholds()
+        with _timeseries_lock:
+            if len(_timeseries_cache) > 256:
+                _timeseries_cache.clear()
+            _timeseries_cache[key] = (now, payload)
+        return jsonify(payload)
+    except Exception:
+        app.logger.exception("Failed to build risk time series")
+        return jsonify(error="risk time series unavailable"), 503
+
+
 @app.get("/api/firewall/blocks")
 @require_auth
 def api_firewall_blocks():
@@ -1924,6 +1972,11 @@ class AIIDPSApplication:
                 anomaly_score=getattr(detection, "anomaly_score", None),
                 owner_user_id=owner_user_id,
             )
+            if fw.applied:
+                record_firewall_marker(
+                    "block", ip=policy.src_ip, attack_type=policy.attack_type, permanent=fw.permanent,
+                    duration_seconds=policy.duration_seconds, reason=policy.reason, protected_ip=protected_ip,
+                )
             block_detection = dict(detection.to_dict(), protected_ip=protected_ip)
             record_block(
                 block_detection, policy.to_dict(), firewall_status=fw.status.value,
@@ -2328,6 +2381,12 @@ def on_firewall_change(record: dict) -> None:
             incident = incident_manager.get(incident_id)
             if incident:
                 record_dashboard_incident(incident)
+        if record["status"] in (FirewallStatus.EXPIRED.value, FirewallStatus.UNBLOCKED.value):
+            record_firewall_marker(
+                "expire" if record["status"] == FirewallStatus.EXPIRED.value else "unblock",
+                ip=record.get("ip"), attack_type=record.get("attack_type"), permanent=bool(record.get("permanent")),
+                reason=record.get("detail"), protected_ip=record.get("protected_ip"),
+            )
         AIIDPSApplication.publish_event(
             "firewall.action",
             incident_id=incident_id,
