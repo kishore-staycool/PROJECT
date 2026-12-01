@@ -105,7 +105,8 @@ def main(argv: list[str]) -> int:
     if argv[:1] != ["--update"]:
         print(__doc__)
         return 2
-    names = {"best_model.keras", "scaler.pkl", "anomaly_isolation_forest.pkl"}
+    names = {"best_model.keras", "scaler.pkl", "anomaly_isolation_forest.pkl",
+             "advanced_ids_model_v3.h5", "scaler_v3.pkl"}  # task 5: v3 is the default AI model
     hashes = {name: sha256(name) for name in sorted(names) if os.path.isfile(name)}
     with open(HASH_FILE, "w", encoding="utf-8") as fh:
         json.dump({"sha256": hashes}, fh, indent=2)
