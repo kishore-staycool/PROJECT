@@ -89,7 +89,7 @@ from notification_service import AsyncAlertDispatcher, IncidentEmailNotifier
 from sniffer import PacketSniffer
 from interface_selection import select_interface
 from network_identity import get_interfaces, get_local_ips, get_local_ips_cached, is_local_ip
-from runtime_config import load_config
+from runtime_config import ignored_settings, load_config
 from runtime_observer_api import create_runtime_observer_blueprint
 from settings_api import create_settings_blueprint
 from capture_session_api import create_capture_session_blueprint
@@ -2604,11 +2604,35 @@ if firewall_manager.mode_source == "os-env":
 firewall_manager.add_listener(on_firewall_change)
 
 
+def apply_runtime_config(path: str | None = None) -> None:
+    """P26: the runtime-config values that used to be validated and then ignored.
+
+    log_level sets the log level; firewall_enabled=false forces the firewall
+    to mode "off" (never the other way: true leaves IDPS_FIREWALL_MODE in
+    charge). Fields that still control nothing are reported once.
+    """
+    path = path or ids_app.config_path
+    try:
+        config = load_config(path)
+    except (OSError, ValueError) as exc:
+        logger.warning("Runtime config %s not applied: %s", path, exc)
+        return
+    logging.getLogger().setLevel(getattr(logging, config.log_level, logging.INFO))
+    if not config.firewall_enabled and firewall_manager.mode != "off":
+        logger.warning("firewall_enabled=false in %s: firewall mode forced to 'off' (was %s)",
+                       path, firewall_manager.mode)
+        firewall_manager.mode = "off"
+        firewall_manager.set_mode_source(f"firewall_enabled=false in {path}")
+    for message in ignored_settings(config):
+        logger.warning(message)
+
+
 def start_background_services():
     """Incident lifecycle timer + firewall worker (reconciles persisted blocks)."""
     from policy_engine import offence_log
 
     offence_log.preload()  # repeat-offender history, before the first packet
+    apply_runtime_config()
     for path in unloaded_dotenv_files():
         logger.warning(
             "A .env file exists at %s but was not loaded (CHIPI was started from %s; loaded: %s). "

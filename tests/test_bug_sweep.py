@@ -257,3 +257,38 @@ def test_p19_lifetime_totals_keep_counting_past_the_window():
     finally:
         ds.clear_dashboard_state()
         assert ds.get_dashboard_snapshot()["lifetime_packets"] == 0
+
+
+# --- P26: runtime-config values are applied or reported, never silently ignored ---
+def test_p26_runtime_config_values(app_module, tmp_path, monkeypatch, caplog):
+    import json
+    import logging
+
+    from firewall import FirewallManager
+
+    fw = FirewallManager(mode="dry_run", db_path=str(tmp_path / "fw.db"), local_ips=lambda: set(),
+                         system_ips=lambda: set())
+    monkeypatch.setattr(app_module, "firewall_manager", fw)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "level", root.level)
+    cfg = tmp_path / "runtime_config.json"
+    cfg.write_text(json.dumps({"log_level": "warning", "firewall_enabled": False, "ai_threshold": 0.3,
+                               "alert_severities": ["LOW"]}), encoding="utf-8")
+    caplog.set_level(logging.WARNING)
+    app_module.apply_runtime_config(str(cfg))
+    assert root.level == logging.WARNING
+    assert fw.mode == "off" and "firewall_enabled=false" in fw.mode_source
+    text = caplog.text
+    assert "'ai_threshold' is ignored" in text and "'alert_severities' is ignored" in text
+    assert "'protected_ips'" not in text  # default value: nothing to report
+    import detect
+    assert detect.AI_THRESHOLD != 0.3  # never wired into detection
+
+    cfg.write_text(json.dumps({"firewall_enabled": True}), encoding="utf-8")
+    fw2 = FirewallManager(mode="dry_run", db_path=str(tmp_path / "fw2.db"), local_ips=lambda: set(),
+                          system_ips=lambda: set())
+    monkeypatch.setattr(app_module, "firewall_manager", fw2)
+    app_module.apply_runtime_config(str(cfg))
+    assert fw2.mode == "dry_run"  # true never turns enforcement on or changes the mode
+    app_module.apply_runtime_config(str(tmp_path / "missing.json"))  # defaults: no change
+    assert fw2.mode == "dry_run"

@@ -94,6 +94,26 @@ def _validate(data: dict[str, Any]) -> RuntimeConfig:
     )
 
 
+# P26: fields that are validated for backward compatibility but do NOT control
+# anything, and where the real setting lives. (ai_threshold is deliberately not
+# wired in: it would change detect.py's frozen detection threshold.)
+IGNORED_FIELDS: dict[str, str] = {
+    "ai_threshold": "IDPS_AI_THRESHOLD in .env (detect.py)",
+    "alert_severities": "each user's notification preferences (Notifications page)",
+    "protected_ips": "the registered endpoints (Endpoint Management)",
+}
+
+
+def ignored_settings(config: RuntimeConfig) -> list[str]:
+    """One warning per ignored field that a config file sets to a non-default value."""
+    defaults = RuntimeConfig()
+    return [
+        f"runtime config '{name}' is ignored; use {where}"
+        for name, where in IGNORED_FIELDS.items()
+        if getattr(config, name) != getattr(defaults, name)
+    ]
+
+
 def load_config(path: str | os.PathLike[str]) -> RuntimeConfig:
     """Load validated configuration or return safe defaults when absent."""
     target = Path(path)
