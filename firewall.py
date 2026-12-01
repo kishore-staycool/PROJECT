@@ -983,6 +983,8 @@ class FirewallManager:
                 logger.warning("Removed orphan rule %s: %s", rule_name(ip), protected)
                 continue
             with self._lock:
+                if ip in self._active:  # blocked meanwhile by the policy: keep that record
+                    continue
                 record = self._new_record(
                     ip, "Found in Windows Firewall but not in firewall.db (adopted)", None, None, now,
                     PERMANENT_EXPIRES, 0.0, FirewallStatus.BLOCKED, "existing rule adopted at start-up")
