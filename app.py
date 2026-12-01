@@ -1934,8 +1934,6 @@ class AIIDPSApplication:
             )
             firewall_status = fw.status.value
             if fw.new and not fw.upgraded and fw.applied and policy.classification == "ATTACK":
-                # One offence per new block (not per packet) feeds the permanent tier.
-                policy_engine.record_offence(policy.attack_type, policy.src_ip)
                 self.note_flood_source(detection, policy.attack_type)
         elif policy.src_ip in firewall_manager.active_ips():
             firewall_status = None  # still blocked by an earlier decision: keep that state

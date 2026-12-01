@@ -12,8 +12,9 @@ for reconnaissance and HIGH_RISK detections, and per packet for ATTACKs).
 
 Permanent tier (task 3): see ``PERMANENT_TIERS``. A DoS or BruteForce ATTACK
 from a single source becomes a PERMANENT block when it is severe (risk score)
-or a repeat offence within the window. Offences (one per new block, not per
-packet) are counted per source in ``OffenceLog``, which is locked, size-capped
+or a repeat offence within the window. Offences (one per attack episode: a new
+one starts after ``offence_gap_seconds`` of quiet, never one per packet) are
+counted per source in ``OffenceLog``, which is locked, size-capped
 and persisted in the firewall database so it survives restarts. DDoS is never
 made permanent per source (spoofed sources would permanently block innocents).
 
@@ -76,6 +77,10 @@ PERMANENT_TIERS: dict[str, Any] = {
     "after_repeats": max(1, int(_env_seconds("IDPS_PERMANENT_AFTER_REPEATS", 2))),
     "window_seconds": _env_seconds("IDPS_PERMANENT_WINDOW_SECONDS", 86400.0),
     "bruteforce": _env_bool("IDPS_PERMANENT_BRUTEFORCE", True),
+    # A new offence starts when the source attacks again after this much quiet
+    # (same as detect.py's alert event gap). Packets keep reaching the sniffer
+    # while a source is blocked, so "blocked or not" cannot delimit offences.
+    "offence_gap_seconds": _env_seconds("IDPS_OFFENCE_GAP_SECONDS", 120.0),
 }
 
 
@@ -347,6 +352,21 @@ class OffenceLog:
 
 
 offence_log = OffenceLog()
+# (kind, ip) -> time of the last block decision, to delimit offences (episodes)
+_last_decision: OrderedDict[tuple[str, str], float] = OrderedDict()
+_last_decision_lock = threading.Lock()
+
+
+def _new_offence(kind: str, ip: str, now: float) -> bool:
+    """True when this decision starts a new offence for (kind, ip)."""
+    key = (str(kind), str(ip))
+    with _last_decision_lock:
+        last = _last_decision.get(key)
+        _last_decision[key] = now
+        _last_decision.move_to_end(key)
+        while len(_last_decision) > MAX_TRACKED_SOURCES:
+            _last_decision.popitem(last=False)
+    return last is None or now - last > PERMANENT_TIERS["offence_gap_seconds"]
 
 
 def record_offence(kind: str, ip: str, now: Optional[float] = None) -> None:
@@ -365,16 +385,18 @@ def _permanent_reason(rule: str, attack_type: str, src_ip: Optional[str], risk: 
     tier = RESPONSE_MATRIX[rule].get("permanent") or {}
     if not src_ip or context.get("multi_source_flood"):
         return None  # several sources hit this target: per-source permanent blocks are unsafe
+    window = PERMANENT_TIERS["window_seconds"]
+    prior = offence_log.count(attack_type, src_ip, now, window)
+    if _new_offence(attack_type, src_ip, now):
+        offence_log.record(attack_type, src_ip, now)  # one offence per attack episode
+        n = prior + 1
+    else:
+        n = prior
     if tier.get("severe"):
         score = max(float(risk.risk_score or 0.0), float(getattr(detection, "risk_score", 0.0) or 0.0) * 100.0)
         if score >= PERMANENT_TIERS["risk_score"]:
             return f"Severe {attack_type}: risk {score:.0f}"
     if tier.get("repeat"):
-        window = PERMANENT_TIERS["window_seconds"]
-        prior = offence_log.count(attack_type, src_ip, now, window)
-        # While this source is already blocked, this packet belongs to the
-        # offence that block recorded; otherwise it starts a new one.
-        n = prior if context.get("active_block") else prior + 1
         if n >= PERMANENT_TIERS["after_repeats"]:
             hours = window / 3600
             span = f"{hours:.0f} h" if hours >= 1 else f"{window / 60:.0f} min"
@@ -498,6 +520,8 @@ def reset_escalation() -> None:
     """Forget all escalation counters and offences in memory (tests / operator reset)."""
     _tracker.clear()
     offence_log.clear()
+    with _last_decision_lock:
+        _last_decision.clear()
 
 
 class _PolicyEngine:
