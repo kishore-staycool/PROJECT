@@ -14,6 +14,15 @@ NAME = "CHIPI-IDPS"
 ARTIFACTS = ["advanced_ids_model.h5", "scaler.pkl", "label_classes.json",
              "feature_names.json", "clip_thresholds.json"]
 SKIP = {"dist", "build", "venv", ".venv", "env", "__pycache__", "node_modules", "site-packages", "logs"}
+# Copied NEXT TO the exe. Never .env (secrets: the first run writes its own
+# chipi_local.env with a fresh random IDPS_FLASK_SECRET) and never data/
+# (account databases): a new install starts with empty databases.
+# detect.py loads best_model.keras / anomaly_isolation_forest.pkl from the working folder
+# (the exe folder); they were not shipped, so the exe ran without its AI and anomaly layers.
+BESIDE_EXE = [".env.example", "model_hashes.json", "best_model.keras", "anomaly_isolation_forest.pkl"]
+NEVER_COPY = [".env", "data/ (idps.db, firewall.db, incidents, capture sessions)"]
+# Empty folders the app writes to; created beside the exe, populated at run time.
+EMPTY_DIRS = ["data", os.path.join("data", "capture_sessions"), "logs"]
 # Imported dynamically by the app (capture_session exports) or needing data files -> collect everything.
 COLLECT_ALL = ["webview", "pythonnet", "clr_loader", "scapy", "docx", "openpyxl",
                "tensorflow", "keras", "sklearn"]
@@ -76,7 +85,9 @@ def main():
             print(f"(not installed, skipped: {pkg})")
 
     logo = os.path.join("static", "assets", "chipi-logo.jpg")
-    if os.path.isfile(logo):
+    if args.dry_run and os.path.isfile("chipi.ico"):
+        cmd += ["--icon", "chipi.ico"]  # a dry run never rewrites files
+    elif os.path.isfile(logo):
         try:
             from PIL import Image
             Image.open(logo).convert("RGBA").save("chipi.ico", sizes=[(256, 256), (64, 64), (32, 32), (16, 16)])
@@ -86,6 +97,12 @@ def main():
     cmd.append("launcher.py")
 
     print("\nPyInstaller command:\n ", " ".join(f'"{c}"' if " " in c else c for c in cmd), "\n")
+    print("Copied beside the exe:", ", ".join(n for n in BESIDE_EXE if os.path.isfile(n)) or "nothing")
+    for name in BESIDE_EXE:
+        if not os.path.isfile(name):
+            print(f"WARNING: {name} not found -> not copied")
+    print("Empty folders created beside the exe:", ", ".join(EMPTY_DIRS))
+    print("NOT copied (by design):", "; ".join(NEVER_COPY))
     if args.dry_run:
         return
     subprocess.check_call(cmd)
@@ -99,11 +116,13 @@ def main():
                 if os.path.relpath(d, ROOT) == rel:
                     os.makedirs(dst, exist_ok=True)
                     shutil.copy2(os.path.join(d, name), dst)
-    if os.path.isfile(".env"):
-        shutil.copy2(".env", out)
-    if os.path.isdir("data") and not os.path.exists(os.path.join(out, "data")):
-        shutil.copytree("data", os.path.join(out, "data"))
-        print("Copied existing data/ (accounts, endpoints, runtime_config.json) beside the exe.")
+    for name in BESIDE_EXE:
+        if os.path.isfile(name):
+            shutil.copy2(name, out)
+    for rel in EMPTY_DIRS:
+        os.makedirs(os.path.join(out, rel), exist_ok=True)
+    if os.path.exists(os.path.join(out, ".env")):
+        print("WARNING: dist contains a .env from an older build; delete it before shipping.")
     print(f"\nBuilt: {os.path.join(out, NAME + '.exe')}")
 
     if os.name == "nt" and not args.no_shortcut:
