@@ -1,0 +1,72 @@
+CHIPI AI classifier v3 - CICIDS2017, 14 classes, duplicates removed BEFORE the split
+Preprocessing: arcsinh + MinMaxScaler fitted on the train split only (scaler_v3.pkl is the full Pipeline);
+test values clipped to [0,1]. Architecture 128-64-32 dense + dropout, softmax(14), batch 2048,
+early stopping on validation loss (patience 5), CPU.
+
+DATA
+  rows loaded                         2830743
+  after inf/NaN drop                  2827876
+  in the 14 classes (dropped {'Heartbleed': 11})  2827865
+  BEFORE dedup 2827865 -> AFTER dedup 1986959 (removed 840906)
+  split seed 42 | train 1589567 = fit 1430610 + validation 158957 | test 397392
+
+VARIANTS (selection metric = VALIDATION macro-F1; test set not used for selection)
+  A: val macro-F1 68.30% | val accuracy 99.63% | 40 epochs | training time 869.9s | fit rows 1430610
+     no class weights
+  B: val macro-F1 67.38% | val accuracy 98.79% | 17 epochs | training time 352.6s | fit rows 1430610
+     dampened weights sqrt(N/(k*n_c)) capped at 10: BENIGN=0.29, Bot=10.00, DDoS=1.05, DoS GoldenEye=3.71, DoS Hulk=0.92, DoS Slowhttptest=5.22, DoS slowloris=5.34, FTP-Patator=5.77, Infiltration=10.00, PortScan=9.29, SSH-Patator=6.71, Web Attack - Brute Force=9.92, Web Attack - Sql Injection=10.00, Web Attack - XSS=10.00
+  C: val macro-F1 71.15% | val accuracy 99.64% | 40 epochs | training time 940.4s | fit rows 1447016
+     no class weights + 2x oversampling of 10 classes with <5,000 train rows (Bot, DoS Slowhttptest, DoS slowloris, FTP-Patator, Infiltration, PortScan, SSH-Patator, Web Attack - Brute Force, Web Attack - Sql Injection, Web Attack - XSS); fit rows 1447016
+  CHOSEN: variant C
+
+TEST SET - evaluated once, variant C (training time 940.4s)
+
+TABLE 5.1 - overall (untouched stratified 20% test set, 397392 rows)
+Accuracy                 99.64%
+Precision (weighted)     99.59%
+Recall (weighted)        99.64%
+F1-Score (weighted)      99.59%
+F1-Score (macro)         74.20%
+False Positive Rate      0.12%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               99.70%    99.88%    99.79%    331732
+DoS Hulk                             99.56%    99.03%    99.30%     33508
+DoS Slowhttptest                     88.26%    97.99%    92.87%      1043
+DDoS                                 99.91%    99.88%    99.89%     25538
+PortScan                             90.54%    96.05%    93.22%       329
+FTP/SSH-Patator                      99.59%    97.84%    98.71%      1481
+Web Attack - Brute Force             61.90%     4.51%     8.41%       288
+
+All 14 classes
+BENIGN                               99.70%    99.88%    99.79%    331732
+Bot                                  97.44%    54.48%    69.89%       279
+DDoS                                 99.91%    99.88%    99.89%     25538
+DoS GoldenEye                        98.28%    97.42%    97.85%      2057
+DoS Hulk                             99.56%    99.03%    99.30%     33508
+DoS Slowhttptest                     88.26%    97.99%    92.87%      1043
+DoS slowloris                        97.04%    98.69%    97.86%       996
+FTP-Patator                          98.83%    99.41%    99.12%       851
+Infiltration                        100.00%    71.43%    83.33%         7
+PortScan                             90.54%    96.05%    93.22%       329
+SSH-Patator                          99.83%    94.92%    97.31%       630
+Web Attack - Brute Force             61.90%     4.51%     8.41%       288
+Web Attack - Sql Injection            0.00%     0.00%     0.00%         4
+Web Attack - XSS                      0.00%     0.00%     0.00%       130
+
+Confusion matrix (rows = true, cols = predicted, order = label_classes.json)
+BENIGN                      331345       4      24      33     137     129      15       5       0      33       1       6       0       0
+Bot                            127     152       0       0       0       0       0       0       0       0       0       0       0       0
+DDoS                            30       0   25507       0       0       1       0       0       0       0       0       0       0       0
+DoS GoldenEye                   52       0       0    2004       0       1       0       0       0       0       0       0       0       0
+DoS Hulk                       325       0       0       0   33183       0       0       0       0       0       0       0       0       0
+DoS Slowhttptest                 6       0       0       0       0    1022      15       0       0       0       0       0       0       0
+DoS slowloris                    8       0       0       0       0       5     983       0       0       0       0       0       0       0
+FTP-Patator                      5       0       0       0       0       0       0     846       0       0       0       0       0       0
+Infiltration                     2       0       0       0       0       0       0       0       5       0       0       0       0       0
+PortScan                         5       0       0       0       8       0       0       0       0     316       0       0       0       0
+SSH-Patator                     27       0       0       0       0       0       0       5       0       0     598       0       0       0
+Web Attack - Brute Force       275       0       0       0       0       0       0       0       0       0       0      13       0       0
+Web Attack - Sql Injection       3       0       0       1       0       0       0       0       0       0       0       0       0       0
+Web Attack - XSS               127       0       0       1       0       0       0       0       0       0       0       2       0       0
