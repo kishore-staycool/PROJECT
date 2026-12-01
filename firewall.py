@@ -799,6 +799,37 @@ class FirewallManager:
         with self._lock:
             return ip in self._active
 
+    def status_for(self, ip: str | None) -> str | None:
+        """Read-only: the state of ``ip``'s current block, or None when it has none.
+
+        "PERMANENT" for an active permanent real (BLOCKED) block; otherwise the
+        record's status (BLOCKED, PENDING, DRY_RUN, ...). A block past its expiry
+        that the sweeper has not closed yet reads as EXPIRED, one being removed
+        as UNBLOCKED.
+        """
+        canonical = canonical_ip(ip) if ip else None
+        if canonical is None:
+            return None
+        now = self._clock()
+        with self._lock:
+            record = self._active.get(canonical)
+            if record is None:
+                return None
+            if record.pending_unblock:
+                return FirewallStatus.UNBLOCKED.value
+            if not record.permanent and record.expires_at <= now:
+                return FirewallStatus.EXPIRED.value
+            if record.permanent and record.status is FirewallStatus.BLOCKED:
+                return "PERMANENT"
+            return record.status.value
+
+    def active_block(self, ip: str | None) -> dict[str, Any] | None:
+        """Read-only copy of ``ip``'s active block record, if any."""
+        canonical = canonical_ip(ip) if ip else None
+        with self._lock:
+            record = self._active.get(canonical) if canonical else None
+            return record.to_dict(self._clock()) if record is not None else None
+
     def active_ips(self) -> set[str]:
         with self._lock:
             return set(self._active)

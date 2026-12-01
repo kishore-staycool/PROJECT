@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 from enum import Enum
 from functools import wraps
 from types import SimpleNamespace
@@ -1009,6 +1010,7 @@ def _block_view(block: dict) -> dict:
         firewall_status=status,
         verified=status == FirewallStatus.BLOCKED.value,
         error=block.get("detail") if status == FirewallStatus.FAILED.value else None,
+        suppressed=ids_app.suppressed_count(block.get("block_id")),
     )
     return view
 
@@ -1084,6 +1086,7 @@ def api_firewall_status():
     try:
         status = firewall_manager.status()
         status["ddos_note"] = DDOS_NOTE
+        status["suppressed_already_blocked"] = ids_app.suppressed_total
         return jsonify(status)
     except Exception:
         app.logger.exception("Failed to read firewall status")
@@ -1291,6 +1294,10 @@ class AIIDPSApplication:
         self.incidents_created = 0
         self.incidents_updated = 0
         self._flood_sources: dict = {}
+        # Detections from an already-blocked source that created no incident / alert
+        # (task 4, Problem 3): total and per block record.
+        self.suppressed_total = 0
+        self._suppressed: OrderedDict = OrderedDict()
 
         self.last_packet_timestamp = None
         self.last_processing_error_timestamp = None
@@ -1729,6 +1736,8 @@ class AIIDPSApplication:
             record_reconnaissance(detection_record)
             if not getattr(detection, "new_alert", False):
                 return
+            if self.suppress_if_blocked(detection):
+                return
 
             match = self.resolve_protected_match(detection.src_ip, detection.dst_ip)
             owner_user_id = getattr(match, "owner_user_id", None)
@@ -1836,6 +1845,8 @@ class AIIDPSApplication:
         """
         try:
             if not getattr(detection, "new_alert", False):
+                return
+            if self.suppress_if_blocked(detection):
                 return
             match = self.resolve_protected_match(detection.src_ip, detection.dst_ip)
             owner_user_id = getattr(match, "owner_user_id", None)
@@ -2245,6 +2256,11 @@ class AIIDPSApplication:
                 self.record_packet_processed()
                 return
 
+            if self.suppress_if_blocked(detection):
+                # already blocked: Live Traffic / risk keep counting, no new incident or alert
+                self.record_packet_processed()
+                return
+
             incident, created = incident_manager.ingest_detection(
                 source_ip=detection.src_ip,
                 attack_type=detection.attack_type or "Unknown",
@@ -2307,6 +2323,42 @@ class AIIDPSApplication:
 
         except Exception as exc:
             self.record_processing_failure(exc)
+
+    # Firewall states in which the source really is blocked right now. DRY_RUN is
+    # not: nothing stops the traffic, so the operator keeps seeing every alert.
+    SUPPRESSING_STATES = frozenset({"BLOCKED", "PENDING", "PERMANENT"})
+    MAX_SUPPRESSED_KEYS = 4096
+
+    def suppress_if_blocked(self, detection) -> bool:
+        """True when ``detection``'s source is actively blocked: no new incident,
+        alert, e-mail or toast is produced for it. The block's incident (if still
+        ACTIVE) quietly counts the packet; Live Traffic was already recorded.
+        The suppression ends by itself when the block expires or is unblocked.
+        """
+        src = getattr(detection, "src_ip", None)
+        if not src:
+            return False
+        try:
+            if firewall_manager.status_for(src) not in self.SUPPRESSING_STATES:
+                return False
+            block = firewall_manager.active_block(src) or {}
+            incident_manager.touch(block.get("incident_id"),
+                                   detection_methods=getattr(detection, "detected_by", None))
+        except Exception:
+            logger.exception("Already-blocked check failed for %s", src)
+            return False
+        key = block.get("block_id") or src
+        with self.metrics_lock:
+            self.suppressed_total += 1
+            self._suppressed[key] = self._suppressed.get(key, 0) + 1
+            self._suppressed.move_to_end(key)
+            while len(self._suppressed) > self.MAX_SUPPRESSED_KEYS:
+                self._suppressed.popitem(last=False)
+        return True
+
+    def suppressed_count(self, block_id) -> int:
+        with self.metrics_lock:
+            return int(self._suppressed.get(block_id, 0))
 
     MULTI_SOURCE_WINDOW_SECONDS = 3600.0
     MULTI_SOURCE_MIN_SOURCES = 3

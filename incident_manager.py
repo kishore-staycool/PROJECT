@@ -568,6 +568,28 @@ class IncidentManager:
             self._persist(incident)
             return True
 
+    def touch(self, incident_id: str | None, *, timestamp: float | None = None,
+              detection_methods: list[str] | set[str] | None = None) -> bool:
+        """Quietly count one more packet on an existing ACTIVE incident.
+
+        Used for packets from a source that is already actively blocked:
+        packet_count, last_seen and detection methods stay accurate, but no
+        incident is created or reopened and nothing else changes.
+        """
+        if not incident_id:
+            return False
+        now = self._clock() if timestamp is None else float(timestamp)
+        with self._lock:
+            incident = self._incidents.get(incident_id)
+            if incident is None or incident.status != STATUS_ACTIVE:
+                return False
+            incident.last_seen = max(incident.last_seen, now)
+            incident.packet_count += 1
+            if detection_methods:
+                incident.detection_methods.update(map(str, detection_methods))
+            self._persist_later(incident)
+            return True
+
     # ------------------------------------------------------------------
     # Outcome / manual lifecycle
     # ------------------------------------------------------------------
