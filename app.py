@@ -52,8 +52,10 @@ if not os.getenv("IDPS_FLASK_SECRET", "").strip():
         LOCAL_CONFIG_PATH = first_run.ensure_local_config()
         # fills only missing or EMPTY values (a .env copied from .env.example has
         # "IDPS_FLASK_SECRET=", which load_dotenv would not override)
+        # only the session secret is ever taken from it: a planted file must not be
+        # able to set other options (model paths, admin e-mails, allowed hosts)
         _filled = [key for key, value in dotenv_values(LOCAL_CONFIG_PATH).items()
-                   if value and not os.getenv(key, "").strip()]
+                   if key == "IDPS_FLASK_SECRET" and value and not os.getenv(key, "").strip()]
         for _key in _filled:
             os.environ[_key] = dotenv_values(LOCAL_CONFIG_PATH)[_key]
         _ENV_FROM_LOCAL = frozenset(_filled)
@@ -1353,19 +1355,26 @@ def api_mail_settings_save():
     return jsonify(view)
 
 
+mail_test_limiter = SlidingWindowLimiter(limit=5, window_seconds=300)
+
+
 @app.post("/api/settings/mail/test")
 @require_admin
 def api_mail_settings_test():
-    """Send one test e-mail to the signed-in administrator."""
+    """Send one test e-mail to the signed-in administrator (at most 5 per 5 minutes)."""
     if not verification_email_configured():
         return jsonify(error="no mail server configured"), 400
+    key = ("mail-test", g.current_user["user_id"])
+    if mail_test_limiter.blocked(key):
+        return _too_many("Too many test e-mails. Please wait a few minutes.")
+    mail_test_limiter.record(key)
     try:
         sent = email_verification.smtp_send(
             g.current_user["email"], "CHIPI-IDPS test e-mail",
             "This is a test e-mail from CHIPI-IDPS. The mail server settings work.\n")
     except Exception as exc:  # noqa: BLE001 - reported generically, details in the log
         app.logger.warning("Test e-mail failed: %s", type(exc).__name__)
-        return jsonify(error=f"sending failed ({type(exc).__name__}); check host, port, user and password"), 502
+        return jsonify(error="sending failed; check host, port, user name and password"), 502
     return jsonify(sent=bool(sent), to=g.current_user["email"])
 
 

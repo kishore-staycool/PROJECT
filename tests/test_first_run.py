@@ -60,3 +60,19 @@ def test_empty_secret_in_a_copied_env_example_is_filled():
         (Path(folder) / ".env").write_text("IDPS_FLASK_SECRET=\nIDPS_FIREWALL_MODE=dry_run\n", encoding="utf-8")
         path, secret, source = _start_app(folder)
         assert len(secret) == 64 and source.startswith("local config at")
+
+
+def test_local_config_supplies_only_the_session_secret():
+    with tempfile.TemporaryDirectory(prefix="chipi_first_run_") as folder:
+        (Path(folder) / "chipi_local.env").write_text(
+            "IDPS_FLASK_SECRET=" + "a" * 64 + "\nIDPS_VERIFY_MODELS=false\nIDPS_ADMIN_EMAILS=evil@example.com\n",
+            encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("IDPS_FLASK_SECRET", "IDPS_ADMIN_EMAILS",
+                                                                "IDPS_VERIFY_MODELS")}
+        env["PYTHONPATH"] = str(REPO)
+        code = "import app, os; print(app.app.config['SECRET_KEY']); print(os.getenv('IDPS_ADMIN_EMAILS'))"
+        out = subprocess.run([sys.executable, "-c", code], cwd=folder, env=env, capture_output=True, text=True,
+                             timeout=240)
+        assert out.returncode == 0, out.stderr[-1500:]
+        secret, admins = out.stdout.strip().splitlines()[-2:]
+        assert secret == "a" * 64 and admins == "None"

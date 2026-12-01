@@ -481,3 +481,24 @@ def test_no_discovery_outside_enforce(tmp_path):
     fw.start(discover=False)
     fw.shutdown(timeout=2)
     assert calls == []
+
+
+
+def test_p31_broken_or_missing_hash_list(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import model_integrity
+
+    bad = tmp_path / "model_hashes.json"
+    bad.write_text("[1, 2]", encoding="utf-8")
+    model = tmp_path / "scaler.pkl"
+    model.write_bytes(b"x")
+    monkeypatch.setattr(model_integrity, "_hash_file_candidates", lambda: [bad])
+    fake = SimpleNamespace(SCALER_PATH=str(model), ANOMALY_MODEL_PATH=None, MODEL_PATH=None)
+    assert model_integrity.guard_detect_models(fake) == [] and fake.SCALER_PATH == str(model)  # dev: warn only
+    monkeypatch.setattr(model_integrity, "_frozen", lambda: True)  # the exe fails closed
+    problems = model_integrity.guard_detect_models(fake)
+    assert problems and fake.SCALER_PATH.endswith(model_integrity.REFUSED_SUFFIX)
+    fake.SCALER_PATH = str(model)
+    monkeypatch.setattr(model_integrity, "_hash_file_candidates", lambda: [tmp_path / "missing.json"])
+    assert model_integrity.guard_detect_models(fake) and fake.SCALER_PATH.endswith(model_integrity.REFUSED_SUFFIX)

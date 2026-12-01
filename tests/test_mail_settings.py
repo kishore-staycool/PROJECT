@@ -186,3 +186,14 @@ def test_bootstrap_not_used_when_mail_is_configured(fresh_install, monkeypatch):
     resp = client.post("/api/auth/register", json={"email": "owner@example.com", "password": "Str0ng-Passw0rd!"})
     assert resp.status_code == 201 and "verified" not in resp.get_json() and sent == ["owner@example.com"]
     assert store.first_user_id() is None  # still needs the code
+
+
+
+def test_test_mail_is_rate_limited(env):
+    app, client, _, monkeypatch = env
+    _admin(app, monkeypatch)
+    client.put("/api/settings/mail", json={"host": "smtp.example.com", "from_addr": "a@example.com",
+                                           "password": PASSWORD})
+    codes = [client.post("/api/settings/mail/test").status_code for _ in range(6)]
+    assert codes == [200] * 5 + [429]
+    app.mail_test_limiter._events.clear()

@@ -39,14 +39,14 @@ def _call(fn_name: str, data: bytes) -> bytes:
     blob_in, _keep_in, DATA_BLOB = _blob(data)
     entropy, _keep_e, _ = _blob(_ENTROPY)
     blob_out = DATA_BLOB()
-    crypt32 = ctypes.windll.crypt32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     fn = getattr(crypt32, fn_name)
     CRYPTPROTECT_UI_FORBIDDEN = 0x01
     # CryptProtectData and CryptUnprotectData take the same argument shape here
     ok = fn(ctypes.byref(blob_in), None, ctypes.byref(entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN,
             ctypes.byref(blob_out))
     if not ok:
-        raise SecretStoreUnavailable(f"{fn_name} failed (Windows error {ctypes.GetLastError()})")
+        raise SecretStoreUnavailable(f"{fn_name} failed (Windows error {ctypes.get_last_error()})")
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:

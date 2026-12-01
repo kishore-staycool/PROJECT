@@ -37,9 +37,14 @@ def sha256(path: str | os.PathLike) -> str:
     return digest.hexdigest()
 
 
+def _frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
 def _hash_file_candidates() -> list[Path]:
-    here = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-    return [Path.cwd() / HASH_FILE, here / HASH_FILE]
+    if _frozen():  # the exe trusts only the list shipped next to itself
+        return [Path(sys.executable).parent / HASH_FILE]
+    return [Path.cwd() / HASH_FILE, Path(__file__).resolve().parent / HASH_FILE]
 
 
 def load_hashes(path: str | os.PathLike | None = None) -> dict[str, str] | None:
@@ -47,7 +52,9 @@ def load_hashes(path: str | os.PathLike | None = None) -> dict[str, str] | None:
         if candidate.is_file():
             with open(candidate, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            return {str(k): str(v).lower() for k, v in (data.get("sha256") or {}).items()}
+            if not isinstance(data, dict) or not isinstance(data.get("sha256"), dict):
+                raise ValueError(f"{candidate} is not a valid hash list")
+            return {str(k): str(v).lower() for k, v in data["sha256"].items()}
     return None
 
 
@@ -59,12 +66,18 @@ def guard_detect_models(detect_module, hashes: dict[str, str] | None = None) -> 
     if hashes is None:
         try:
             hashes = load_hashes()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             hashes = None
             logger.error("Model hash list unreadable: %s", exc)
+            if _frozen():
+                hashes = {}  # fail closed: nothing verifies
     if hashes is None:
-        logger.warning("%s not found: model files cannot be verified before loading", HASH_FILE)
-        return []
+        if _frozen():
+            hashes = {}  # the exe ships the list; without it no model is trusted
+            logger.error("%s missing next to the exe: models are not loaded", HASH_FILE)
+        else:
+            logger.warning("%s not found: model files cannot be verified before loading", HASH_FILE)
+            return []
     problems = []
     for attr, what in MODEL_ATTRS.items():
         path = getattr(detect_module, attr, None)
