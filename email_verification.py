@@ -15,8 +15,38 @@ from email.mime.text import MIMEText
 logger = logging.getLogger(__name__)
 
 
+# Optional provider of the mail settings saved on the Settings page (task 4);
+# app.py installs it. Returns None to fall back to the IDPS_SMTP_* environment.
+_settings_provider = None
+
+
+def set_settings_provider(provider) -> None:
+    global _settings_provider
+    _settings_provider = provider
+
+
+def _saved_config():
+    if _settings_provider is None:
+        return None
+    try:
+        return _settings_provider()
+    except Exception:  # noqa: BLE001 - never let a settings problem break e-mail
+        logger.exception("Saved mail settings unavailable; using the environment")
+        return None
+
+
+def smtp_source() -> str:
+    """Where the effective SMTP configuration comes from: settings, env or none."""
+    if _saved_config():
+        return "settings"
+    return "env" if os.getenv("IDPS_SMTP_HOST", "").strip() else "none"
+
+
 def _get_smtp_config():
-    """Read SMTP configuration from environment."""
+    """SMTP configuration: the Settings page if saved, otherwise the environment."""
+    saved = _saved_config()
+    if saved:
+        return saved["host"], int(saved["port"]), saved["from_addr"], saved["password"]
     host = os.getenv("IDPS_SMTP_HOST", "").strip()
     try:
         port = int(os.getenv("IDPS_SMTP_PORT", "587"))
@@ -46,7 +76,9 @@ def smtp_send(to_addr: str, subject: str, body: str) -> bool:
     msg["To"] = to_addr
     with smtplib.SMTP(host, port, timeout=10) as server:
         server.starttls(context=ssl.create_default_context())
-        server.login(from_addr, password)
+        saved = _saved_config()
+        username = (saved or {}).get("username") or os.getenv("IDPS_SMTP_USERNAME", "").strip() or from_addr
+        server.login(username, password)
         server.send_message(msg)
     return True
 

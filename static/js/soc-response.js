@@ -472,3 +472,36 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('view-firewall').addEventListener('click', firewallClick);
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && INC.drawerId) closeDrawer(); });
 });
+
+/* Mail server settings (task 4): stored server side; the password is write-only. */
+async function loadMailSettings() {
+  try { renderMailSettings(await api('/api/settings/mail')); }
+  catch (e) { const m = document.getElementById('mail-message'); if (m) { m.textContent = `Mail settings unavailable: ${e.message}`; m.className = 'message error'; } }
+}
+function renderMailSettings(s) {
+  const set = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v ?? ''; };
+  set('mail-host', s.host); set('mail-port', s.port || 587); set('mail-from', s.from_addr); set('mail-username', s.username);
+  const pw = document.getElementById('mail-password'); if (pw) { pw.value = ''; pw.placeholder = s.password_set ? '•••••• saved (unchanged)' : 'not set'; }
+  const src = {settings: 'In use: the server saved here.', env: 'In use: IDPS_SMTP_* from .env (nothing saved here).', none: 'No mail server configured: verification codes and alert e-mails cannot be sent.'}[s.source] || '';
+  document.getElementById('mail-source').textContent = `${src}${s.editable ? '' : ' Only the CHIPI administrator can change it.'}`;
+  document.querySelectorAll('#mail-form input, #mail-form button').forEach(el => { el.disabled = !s.editable; });
+  if (!s.encryption_available) document.getElementById('mail-password').disabled = true;
+}
+function mailMsg(text, kind) { const m = document.getElementById('mail-message'); m.textContent = text; m.className = `message ${kind || ''}`; }
+async function saveMailSettings(e) {
+  e.preventDefault();
+  const body = {host: document.getElementById('mail-host').value.trim(), port: Number(document.getElementById('mail-port').value),
+    from_addr: document.getElementById('mail-from').value.trim(), username: document.getElementById('mail-username').value.trim()};
+  const pw = document.getElementById('mail-password').value; if (pw) body.password = pw;
+  try { renderMailSettings(await api('/api/settings/mail', {method: 'PUT', body})); mailMsg('Mail server saved.', 'success'); }
+  catch (err) { mailMsg(err.message, 'error'); }
+}
+async function clearMailPassword() {
+  try { renderMailSettings(await api('/api/settings/mail', {method: 'PUT', body: {password: ''}})); mailMsg('Saved password removed.', 'success'); }
+  catch (err) { mailMsg(err.message, 'error'); }
+}
+async function testMailSettings() {
+  mailMsg('Sending…');
+  try { const r = await api('/api/settings/mail/test', {method: 'POST'}); mailMsg(`Test e-mail sent to ${r.to}.`, 'success'); }
+  catch (err) { mailMsg(err.message, 'error'); }
+}

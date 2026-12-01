@@ -174,6 +174,11 @@ class AuthStore:
                     created_at REAL NOT NULL,
                     FOREIGN KEY(endpoint_id) REFERENCES endpoints(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS notification_preferences (
                     user_id INTEGER PRIMARY KEY,
                     critical_enabled INTEGER NOT NULL DEFAULT 1,
@@ -476,6 +481,21 @@ class AuthStore:
             db.execute("DELETE FROM protected_ips WHERE endpoint_id=?", (endpoint_id,))
             db.execute("DELETE FROM endpoints WHERE id=? AND user_id=?", (endpoint_id, user_id))
             return True
+
+    def get_setting(self, key: str) -> str | None:
+        """Install-wide setting (e.g. the mail server), stored in this database."""
+        with self._connect() as db:
+            row = db.execute("SELECT value FROM app_settings WHERE key=?", (str(key),)).fetchone()
+            return str(row["value"]) if row else None
+
+    def set_setting(self, key: str, value: str | None) -> None:
+        with self._connect() as db:
+            if value is None:
+                db.execute("DELETE FROM app_settings WHERE key=?", (str(key),))
+            else:
+                db.execute("INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                           (str(key), str(value), time.time()))
 
     def first_user_id(self) -> int | None:
         """The earliest verified, active account (the default CHIPI administrator, S8)."""

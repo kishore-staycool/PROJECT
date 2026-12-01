@@ -85,7 +85,10 @@ def unloaded_dotenv_files() -> list[str]:
 
 from flask import Flask, g, jsonify, render_template, request, session
 
+import secret_store
 from auth_service import EMAIL_TAKEN, AuthStore, validate_email
+from mail_settings import MailSettings
+import email_verification
 from email_verification import (
     send_resend_verification_email,
     send_verification_email,
@@ -1293,6 +1296,48 @@ def _api_firewall_block():
     if not result.applied:
         return jsonify(error=result.detail or result.status.value, result=result.to_dict()), 409
     return jsonify(result=result.to_dict())
+
+
+mail_settings = MailSettings(lambda: auth_store, validate_email)
+email_verification.set_settings_provider(mail_settings.effective)
+
+
+@app.get("/api/settings/mail")
+@require_auth
+def api_mail_settings():
+    """Mail server settings (never the password) and whether this user may edit them."""
+    view = mail_settings.public_view()
+    view.update(source=email_verification.smtp_source(), editable=is_admin(g.current_user))
+    return jsonify(view)
+
+
+@app.put("/api/settings/mail")
+@require_admin
+def api_mail_settings_save():
+    try:
+        view = mail_settings.save(request.get_json(silent=True))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except secret_store.SecretStoreUnavailable as exc:
+        return jsonify(error=str(exc)), 400
+    view.update(source=email_verification.smtp_source(), editable=True)
+    return jsonify(view)
+
+
+@app.post("/api/settings/mail/test")
+@require_admin
+def api_mail_settings_test():
+    """Send one test e-mail to the signed-in administrator."""
+    if not verification_email_configured():
+        return jsonify(error="no mail server configured"), 400
+    try:
+        sent = email_verification.smtp_send(
+            g.current_user["email"], "CHIPI-IDPS test e-mail",
+            "This is a test e-mail from CHIPI-IDPS. The mail server settings work.\n")
+    except Exception as exc:  # noqa: BLE001 - reported generically, details in the log
+        app.logger.warning("Test e-mail failed: %s", type(exc).__name__)
+        return jsonify(error=f"sending failed ({type(exc).__name__}); check host, port, user and password"), 502
+    return jsonify(sent=bool(sent), to=g.current_user["email"])
 
 
 @app.route("/api/preferences/notifications", methods=["GET", "PUT"])
