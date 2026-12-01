@@ -343,6 +343,33 @@ def require_auth(view):
     return wrapper
 
 
+def is_admin(user) -> bool:
+    """S8: who may start/stop the shared capture runtime or reset detection state.
+
+    The accounts in IDPS_ADMIN_EMAILS (comma-separated) when set; otherwise the
+    first verified account on this install (lowest user id): the person who set
+    CHIPI up. Every other user still sees everything about their own endpoints.
+    """
+    if not user:
+        return False
+    configured = {e.strip().lower() for e in os.getenv("IDPS_ADMIN_EMAILS", "").split(",") if e.strip()}
+    if configured:
+        return str(user.get("email", "")).strip().lower() in configured
+    try:
+        return int(user.get("user_id")) == auth_store.first_user_id()
+    except (TypeError, ValueError, sqlite3.Error):
+        return False
+
+
+def require_admin(view):
+    @wraps(view)
+    def admin_only(*args, **kwargs):
+        if not is_admin(g.current_user):
+            return jsonify(error="only the CHIPI administrator can do this (IDPS_ADMIN_EMAILS)"), 403
+        return view(*args, **kwargs)
+    return require_auth(admin_only)
+
+
 @app.post("/api/auth/register")
 def api_register():
     payload = json_body(request.get_json(silent=True))
@@ -477,6 +504,7 @@ def api_me():
         id=user["user_id"],
         email=user["email"],
         email_verified=bool(user.get("email_verified", False)),
+        is_admin=is_admin(user),
     )
 
 
@@ -818,7 +846,7 @@ def api_endpoints_detect():
 
 
 @app.route("/api/detection/reset", methods=["POST"])
-@require_auth
+@require_admin
 def api_detection_reset():
     """Clear the behavioral engine's in-memory state (per-host adaptive
     baselines, 1-second buckets, alert dedup table) for this process.
@@ -1344,6 +1372,11 @@ class AIIDPSApplication:
         # (task 4, Problem 3): total and per block record.
         self.suppressed_total = 0
         self._suppressed: OrderedDict = OrderedDict()
+        # S19: an operator's explicit stop is remembered; endpoint changes never restart it.
+        self.user_stopped = False
+        # S18: one full traceback per exception type per FAILURE_LOG_INTERVAL seconds.
+        self._failure_log_at: dict[str, float] = {}
+        self._failure_log_skipped: dict[str, int] = {}
 
         self.last_packet_timestamp = None
         self.last_processing_error_timestamp = None
@@ -1389,6 +1422,7 @@ class AIIDPSApplication:
             with self.metrics_lock:
                 metrics = {
                     "state": state,
+                    "user_stopped": self.user_stopped,
                     "sniffer_running": sniffer_running,
                     "selected_interface": interface,
                     "packets_received": self.packets_received,
@@ -1436,14 +1470,29 @@ class AIIDPSApplication:
         with self.metrics_lock:
             self.packets_processed += 1
 
+    FAILURE_LOG_INTERVAL = 60.0
+
     def record_processing_failure(self, exc):
+        now = time.time()
+        kind = type(exc).__name__
         with self.metrics_lock:
             self.packet_processing_failures += 1
-            self.last_processing_error_timestamp = time.time()
-            self.last_processing_error_type = type(exc).__name__
+            self.last_processing_error_timestamp = now
+            self.last_processing_error_type = kind
             self.last_processing_error_message = str(exc)
+            full = now - self._failure_log_at.get(kind, 0.0) >= self.FAILURE_LOG_INTERVAL
+            if full:
+                self._failure_log_at[kind] = now
+                skipped = self._failure_log_skipped.pop(kind, 0)
+            else:
+                self._failure_log_skipped[kind] = self._failure_log_skipped.get(kind, 0) + 1
 
-        logger.error("Packet processing failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+        # S18: a failing packet stream must not flood the rotating log with tracebacks.
+        if full:
+            logger.error("Packet processing failed: %s: %s (%d more %s failure(s) in the last %.0f s not logged)",
+                         kind, exc, skipped, kind, self.FAILURE_LOG_INTERVAL, exc_info=True)
+        else:
+            logger.debug("Packet processing failed: %s: %s", kind, exc)
 
     def record_detection(self):
         with self.metrics_lock:
@@ -1530,6 +1579,9 @@ class AIIDPSApplication:
             current_interface = self.selected_interface
 
             if state in (RuntimeState.STOPPED, RuntimeState.FAILED):
+                if self.user_stopped:
+                    logger.info("Runtime was stopped by the operator: not restarting it after an endpoint change")
+                    return
                 self.start()
                 return
 
@@ -2582,7 +2634,7 @@ except Exception:
     logger.exception("Capture-session crash recovery failed at startup.")
 
 app.register_blueprint(
-    create_runtime_observer_blueprint(require_auth, ids_app, event_bus, auth_store)
+    create_runtime_observer_blueprint(require_auth, ids_app, event_bus, auth_store, require_admin=require_admin)
 )
 
 app.register_blueprint(create_settings_blueprint(require_auth, lambda: auth_store))

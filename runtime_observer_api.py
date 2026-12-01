@@ -15,8 +15,11 @@ def create_runtime_observer_blueprint(
     ids_app: Any,
     event_bus: Any = None,
     auth_store: Any = None,
+    require_admin: Callable | None = None,
 ) -> Blueprint:
+    """``require_admin`` guards start/stop (shared by every tenant, S8); it defaults to require_auth."""
     blueprint = Blueprint("runtime_observer", __name__, url_prefix="/api/runtime")
+    require_admin = require_admin or require_auth
 
     @blueprint.get("/health")
     @require_auth
@@ -35,8 +38,9 @@ def create_runtime_observer_blueprint(
         )
 
     @blueprint.post("/start")
-    @require_auth
+    @require_admin
     def start():
+        ids_app.user_stopped = False
         started = bool(ids_app.start())
         response = ids_app.health
         response["started"] = started
@@ -45,8 +49,9 @@ def create_runtime_observer_blueprint(
         return jsonify(response)
 
     @blueprint.post("/stop")
-    @require_auth
+    @require_admin
     def stop():
+        ids_app.user_stopped = True  # S19: endpoint changes must not undo this
         ids_app.stop()
         response = ids_app.health
         response["stopped"] = True

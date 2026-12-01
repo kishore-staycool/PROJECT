@@ -41,6 +41,7 @@ def test_s11_detection_reset_error_is_generic(app_module, signed_in, monkeypatch
     import detect
 
     monkeypatch.setattr(detect, "reset_state", lambda: (_ for _ in ()).throw(RuntimeError(SECRET)))
+    monkeypatch.setattr(app_module, "is_admin", lambda user: True)
     resp = signed_in.post("/api/detection/reset")
     assert resp.status_code == 500 and SECRET not in resp.get_data(as_text=True)
 
@@ -127,3 +128,87 @@ def test_p29_verify_email_db_error_is_503(app_module, client, monkeypatch):
     assert resp.status_code == 503 and "temporarily unavailable" in resp.get_json()["error"]
     monkeypatch.undo()
     assert client.post("/api/auth/verify-email", json={"token": "abc"}).status_code == 400
+
+
+# --- S8: shared runtime controls are administrator-only ------------------------
+def test_s8_runtime_controls_need_the_administrator(app_module, client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(app_module.ids_app, "start", lambda: calls.append("start") or True)
+    monkeypatch.setattr(app_module.ids_app, "stop", lambda: calls.append("stop"))
+    import detect
+    monkeypatch.setattr(detect, "reset_state", lambda: calls.append("reset"))
+    monkeypatch.delenv("IDPS_ADMIN_EMAILS", raising=False)
+    admin_id = app_module.auth_store.first_user_id()
+    email, password = _verified_user(app_module)
+    _login(client, email, password)
+    if admin_id is None:  # this test's user is the first account of the suite
+        pytest.skip("needs an earlier account")
+    assert client.get("/api/auth/me").get_json()["is_admin"] is False
+    for url in ("/api/runtime/start", "/api/runtime/stop", "/api/detection/reset"):
+        assert client.post(url).status_code == 403
+    assert calls == []
+    monkeypatch.setenv("IDPS_ADMIN_EMAILS", f"someone@example.com, {email.upper()}")
+    assert client.get("/api/auth/me").get_json()["is_admin"] is True
+    assert client.post("/api/runtime/stop").status_code == 200
+    assert client.post("/api/detection/reset").status_code == 200
+    assert calls == ["stop", "reset"]
+    assert client.get("/api/runtime/health").status_code == 200  # read-only stays open to all users
+
+
+def test_s8_first_account_is_the_default_administrator(tmp_path):
+    from auth_service import AuthStore
+
+    store = AuthStore(str(tmp_path / "a.db"))
+    store.initialize()
+    assert store.first_user_id() is None
+    uid1, tok1 = store.register_user("first@example.com", "Str0ng-Passw0rd!")
+    uid2, tok2 = store.register_user("second@example.com", "Str0ng-Passw0rd!")
+    assert store.first_user_id() is None  # unverified accounts never count
+    store.verify_email(tok2)
+    assert store.first_user_id() == uid2
+    store.verify_email(tok1)
+    assert store.first_user_id() == uid1
+
+
+# --- S19: an operator's stop survives endpoint changes ---------------------------
+def test_s19_endpoint_change_does_not_restart_a_user_stopped_runtime(app_module, monkeypatch):
+    rt = app_module.AIIDPSApplication(sniffer_factory=_FakeSniffer)
+    starts = []
+    monkeypatch.setattr(rt, "start", lambda: starts.append(1) or True)
+    rt.user_stopped = True
+    rt.reconcile_after_endpoint_change()
+    assert starts == [] and rt.health["user_stopped"] is True
+    rt.user_stopped = False
+    rt.reconcile_after_endpoint_change()
+    assert starts == [1]
+
+
+def test_s19_stop_and_start_api_set_the_flag(app_module, client, monkeypatch):
+    monkeypatch.setattr(app_module, "is_admin", lambda user: True)
+    monkeypatch.setattr(app_module.ids_app, "start", lambda: True)
+    monkeypatch.setattr(app_module.ids_app, "stop", lambda: None)
+    email, password = _verified_user(app_module)
+    _login(client, email, password)
+    client.post("/api/runtime/stop")
+    assert app_module.ids_app.user_stopped is True
+    client.post("/api/runtime/start")
+    assert app_module.ids_app.user_stopped is False
+
+
+# --- S18: failing packets do not flood the log with tracebacks --------------------
+def test_s18_one_traceback_per_interval(app_module, caplog):
+    import logging
+
+    rt = app_module.AIIDPSApplication(sniffer_factory=_FakeSniffer)
+    caplog.set_level(logging.DEBUG, logger="app")
+    for i in range(50):
+        rt.record_processing_failure(ValueError(f"bad packet {i}"))
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and errors[0].exc_info is not None
+    assert rt.packet_processing_failures == 50 and rt.last_processing_error_message == "bad packet 49"
+    rt._failure_log_at["ValueError"] -= rt.FAILURE_LOG_INTERVAL  # a minute later
+    rt.record_processing_failure(ValueError("again"))
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2 and "49 more ValueError failure(s)" in errors[1].getMessage()
+    rt.record_processing_failure(KeyError("other type"))  # each type gets its own first traceback
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 3

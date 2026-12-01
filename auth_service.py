@@ -477,6 +477,12 @@ class AuthStore:
             db.execute("DELETE FROM endpoints WHERE id=? AND user_id=?", (endpoint_id, user_id))
             return True
 
+    def first_user_id(self) -> int | None:
+        """The earliest verified, active account (the default CHIPI administrator, S8)."""
+        with self._connect() as db:
+            row = db.execute("SELECT MIN(id) AS id FROM users WHERE email_verified=1 AND status='ACTIVE'").fetchone()
+            return int(row["id"]) if row and row["id"] is not None else None
+
     def get_notification_preferences(self, user_id: int) -> dict[str, Any]:
         """E-mail booleans plus the dashboard sound settings (sound_enabled, sound_volume 0-100)."""
         with self._connect() as db:
