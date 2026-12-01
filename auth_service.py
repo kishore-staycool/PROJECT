@@ -29,6 +29,8 @@ DEFAULT_NOTIFICATION_PREFERENCES = {
     "firewall_enabled": True,
     "system_enabled": True,
 }
+# Dashboard alert sound (task 4): per user, stored with the notification preferences.
+DEFAULT_SOUND_PREFERENCES = {"sound_enabled": False, "sound_volume": 80}
 
 
 def validate_email(email: str) -> str:
@@ -185,6 +187,11 @@ class AuthStore:
                 CREATE INDEX IF NOT EXISTS idx_tokens_user_purpose ON user_tokens(user_id, purpose);
                 """
             )
+            columns = {row[1] for row in db.execute("PRAGMA table_info(notification_preferences)")}
+            if "sound_enabled" not in columns:
+                db.execute("ALTER TABLE notification_preferences ADD COLUMN sound_enabled INTEGER NOT NULL DEFAULT 0")
+            if "sound_volume" not in columns:
+                db.execute("ALTER TABLE notification_preferences ADD COLUMN sound_volume INTEGER NOT NULL DEFAULT 80")
 
     def register_user(self, email: str, password: str) -> tuple[int, str]:
         email = validate_email(email)
@@ -466,12 +473,16 @@ class AuthStore:
             db.execute("DELETE FROM endpoints WHERE id=? AND user_id=?", (endpoint_id, user_id))
             return True
 
-    def get_notification_preferences(self, user_id: int) -> dict[str, bool]:
+    def get_notification_preferences(self, user_id: int) -> dict[str, Any]:
+        """E-mail booleans plus the dashboard sound settings (sound_enabled, sound_volume 0-100)."""
         with self._connect() as db:
             row = db.execute("SELECT * FROM notification_preferences WHERE user_id=?", (user_id,)).fetchone()
             if row is None:
-                return dict(DEFAULT_NOTIFICATION_PREFERENCES)
-            return {key: bool(row[key]) for key in DEFAULT_NOTIFICATION_PREFERENCES}
+                return {**DEFAULT_NOTIFICATION_PREFERENCES, **DEFAULT_SOUND_PREFERENCES}
+            prefs: dict[str, Any] = {key: bool(row[key]) for key in DEFAULT_NOTIFICATION_PREFERENCES}
+            prefs["sound_enabled"] = bool(row["sound_enabled"])
+            prefs["sound_volume"] = max(0, min(100, int(row["sound_volume"])))
+            return prefs
 
     def update_notification_preferences(self, user_id: int, values: dict[str, bool]) -> None:
         """Only real JSON booleans are accepted (``bool("false")`` is True); unknown keys are ignored."""
@@ -479,11 +490,15 @@ class AuthStore:
             raise ValueError("preferences must be a JSON object")
         current = self.get_notification_preferences(user_id)
         for key, value in values.items():
-            if key in current:
+            if key == "sound_volume":
+                if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+                    raise ValueError("sound_volume must be a whole number from 0 to 100")
+                current[key] = value
+            elif key in current:
                 if not isinstance(value, bool):
                     raise ValueError(f"{key} must be true or false")
                 current[key] = value
-        columns = list(DEFAULT_NOTIFICATION_PREFERENCES)
+        columns = list(DEFAULT_NOTIFICATION_PREFERENCES) + list(DEFAULT_SOUND_PREFERENCES)
         with self._connect() as db:
             db.execute(
                 "UPDATE notification_preferences SET " + ",".join(f"{c}=?" for c in columns) + " WHERE user_id=?",

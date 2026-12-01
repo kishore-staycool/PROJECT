@@ -80,6 +80,39 @@ def test_preferences_accept_only_real_booleans(app_module, client):
         assert client.put(url, json={"unknown": "x", "high_enabled": True}).status_code == 200
 
 
+def test_sound_preferences_are_stored_per_user(app_module, client):
+    """Task 4: the alert-sound switch and volume live in the preferences API, not localStorage."""
+    email, password = _verified_user(app_module)
+    _login(client, email, password)
+    prefs = client.get("/api/preferences/notifications").get_json()["preferences"]
+    assert prefs["sound_enabled"] is False and prefs["sound_volume"] == 80
+    resp = client.put("/api/preferences/notifications", json={"sound_enabled": True, "sound_volume": 35})
+    assert resp.status_code == 200
+    assert resp.get_json()["preferences"]["sound_enabled"] is True
+    assert client.get("/api/settings").get_json()["preferences"]["sound_volume"] == 35
+    for bad in (101, -1, 50.5, "60", True, None):
+        assert client.put("/api/preferences/notifications", json={"sound_volume": bad}).status_code == 400
+    assert client.get("/api/preferences/notifications").get_json()["preferences"]["sound_volume"] == 35
+
+
+def test_sound_columns_are_added_to_an_old_database(tmp_path):
+    import sqlite3
+
+    from auth_service import AuthStore
+
+    db = tmp_path / "old.db"
+    with sqlite3.connect(db) as conn:  # the task 3 schema, without the sound columns
+        conn.execute("CREATE TABLE notification_preferences (user_id INTEGER PRIMARY KEY, "
+                     "critical_enabled INTEGER NOT NULL DEFAULT 1, high_enabled INTEGER NOT NULL DEFAULT 1, "
+                     "medium_enabled INTEGER NOT NULL DEFAULT 1, low_enabled INTEGER NOT NULL DEFAULT 1, "
+                     "firewall_enabled INTEGER NOT NULL DEFAULT 1, system_enabled INTEGER NOT NULL DEFAULT 1)")
+        conn.execute("INSERT INTO notification_preferences(user_id) VALUES (7)")
+    store = AuthStore(str(db))
+    store.initialize()
+    prefs = store.get_notification_preferences(7)
+    assert prefs["sound_enabled"] is False and prefs["sound_volume"] == 80 and prefs["high_enabled"] is True
+
+
 def test_endpoint_registration_syncs_asset_inventory(app_module, client, monkeypatch):
     email, password = _verified_user(app_module)
     _login(client, email, password)

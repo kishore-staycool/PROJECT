@@ -6,8 +6,7 @@
 const SEVS = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
 const SEV_COLOR = {CRITICAL: '#ef4444', HIGH: '#f97316', MEDIUM: '#eab308', LOW: '#38bdf8'};
 const INC = {status: 'active', sev: '', type: '', q: '', since: null, until: null, rows: new Map(), primed: false,
-  drawerId: null, drawerSig: '', seenSev: null, seenBlocks: null, sound: false, audio: null, types: ''};
-try { INC.sound = localStorage.getItem('chipi.sound') === 'on'; } catch (_) { INC.sound = false; }
+  drawerId: null, drawerSig: '', seenSev: null, seenBlocks: null, types: ''};
 
 /* ---------- formatting ---------- */
 function fmtLeft(sec) {
@@ -83,10 +82,12 @@ function socAfterPoll() {
     return;
   }
   let alerts = 0;
+  const sound = [];
   for (const x of inc) {
     const s = String(x.severity).toUpperCase(), before = INC.seenSev.get(x.incident_id);
     if (before === s) continue;
     INC.seenSev.set(x.incident_id, s);
+    if ((s === 'HIGH' || s === 'CRITICAL') && before !== 'CRITICAL') sound.push(`inc:${x.incident_id}`);
     if ((s === 'HIGH' || s === 'CRITICAL') && before !== 'CRITICAL' && alerts < 3) {
       toast(before ? `Incident escalated to ${s}` : `New ${s} incident`, `${x.attack_type || 'Unknown'} from ${x.source_ip} → ${x.protected_ip || x.destination_ip || '—'}`, 'error');
       alerts++;
@@ -97,6 +98,7 @@ function socAfterPoll() {
     if (INC.seenBlocks.has(key)) continue;
     INC.seenBlocks.add(key);
     const s = String(b.status).toUpperCase();
+    if (['BLOCKED', 'DRY_RUN', 'PENDING'].includes(s)) sound.push(`blk:${key}`);
     if (['BLOCKED', 'DRY_RUN', 'PENDING'].includes(s) && alerts < 5) {
       const title = b.permanent ? 'PERMANENT block' : s === 'DRY_RUN' ? 'Would block (dry run)' : 'Firewall block';
       toast(title, `${b.ip} · ${blockSummary(b)}`, 'error');
@@ -105,27 +107,83 @@ function socAfterPoll() {
   }
   if (INC.seenSev.size > 5000) INC.seenSev.clear();
   if (INC.seenBlocks.size > 5000) INC.seenBlocks.clear();
-  if (alerts && INC.sound) beep();
+  playAlert(sound);
 }
-function beep() {
+/* Alert sound (task 4): ONE short chime per new HIGH/CRITICAL incident and per new
+   block, never repeated for the same event. Synthesised with Web Audio (no file),
+   near peak level with a limiter so it cannot clip. On/off + volume are saved in
+   the user's preferences (server side), not in this browser. */
+const SOUND = {ctx: null, played: new Set(), log: []};
+window.CHIPI_SOUND_LOG = SOUND.log;  // [{at, keys, played}] - read by the E2E test
+function soundPrefs() {
+  const p = APP.prefs || {}, v = Number(p.sound_volume);
+  return {on: p.sound_enabled === true, volume: Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 80};
+}
+function audioCtx() {
+  const C = window.AudioContext || window.webkitAudioContext; if (!C) return null;
+  try { SOUND.ctx = SOUND.ctx || new C(); if (SOUND.ctx.state === 'suspended') SOUND.ctx.resume().catch(() => {}); }
+  catch (_) { return null; }
+  return SOUND.ctx;
+}
+function chime(volume) {
+  const ctx = audioCtx(); if (!ctx || volume <= 0) return false;
   try {
-    const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
-    INC.audio = INC.audio || new C();
-    const o = INC.audio.createOscillator(), g = INC.audio.createGain();
-    o.type = 'sine'; o.frequency.value = 880; g.gain.value = 0.05;
-    o.connect(g); g.connect(INC.audio.destination); o.start(); o.stop(INC.audio.currentTime + 0.18);
-  } catch (_) { /* sound is optional */ }
+    const t = ctx.currentTime + 0.01, master = ctx.createGain(), limit = ctx.createDynamicsCompressor();
+    master.gain.value = 0.95 * volume / 100;
+    limit.threshold.value = -2; limit.knee.value = 0; limit.ratio.value = 20; limit.attack.value = 0.001; limit.release.value = 0.08;
+    master.connect(limit); limit.connect(ctx.destination);
+    // two bright partials, fast attack, ~0.35 s decay: a "pop" + chime, not a beep train
+    [[1318.5, 0.62, 0], [1975.5, 0.38, 0.07]].forEach(([freq, amp, delay]) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'triangle'; o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t + delay);
+      g.gain.exponentialRampToValueAtTime(amp, t + delay + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + delay + 0.36);
+      o.connect(g); g.connect(master); o.start(t + delay); o.stop(t + delay + 0.4);
+    });
+    return true;
+  } catch (_) { return false; /* sound is optional */ }
+}
+/* keys = event ids seen in this poll; each id sounds at most once, a poll with
+   several new events (an incident and its block) gives one chime. */
+function playAlert(keys) {
+  const fresh = keys.filter(k => !SOUND.played.has(k));
+  if (!fresh.length) return;
+  if (SOUND.played.size > 10000) SOUND.played.clear();
+  fresh.forEach(k => SOUND.played.add(k));
+  const {on, volume} = soundPrefs();
+  SOUND.log.push({at: Date.now(), keys: fresh, played: on && chime(volume)});
+  if (SOUND.log.length > 200) SOUND.log.splice(0, SOUND.log.length - 200);
+}
+async function saveSoundPrefs(body) {
+  APP.prefs = Object.assign({}, APP.prefs || {}, body);
+  syncSoundButton();
+  try { const r = await api('/api/preferences/notifications', {method: 'PUT', body}); APP.prefs = r.preferences || APP.prefs; }
+  catch (e) { toast('Sound setting not saved', e.message, 'error'); }
+  syncSoundButton(); renderSoundSettings();
 }
 function toggleSound() {
-  INC.sound = !INC.sound;
-  try { localStorage.setItem('chipi.sound', INC.sound ? 'on' : 'off'); } catch (_) { /* per-viewer convenience only */ }
-  syncSoundButton();
-  if (INC.sound) beep();
+  const on = !soundPrefs().on;
+  if (on) chime(soundPrefs().volume);  // confirms the level; the click also unlocks audio
+  saveSoundPrefs({sound_enabled: on});
+}
+function testSound() {
+  const ok = chime(soundPrefs().volume);
+  const el = document.getElementById('sound-state');
+  if (el) el.textContent = ok ? (soundPrefs().on ? 'Played.' : 'Played (alert sound is off in the top bar).') : 'This browser cannot play sound.';
+}
+function soundVolumeInput(v) { const el = document.getElementById('sound-volume-value'); if (el) el.textContent = String(v); }
+function saveSoundVolume(v) { saveSoundPrefs({sound_volume: Math.round(Number(v))}); }
+function renderSoundSettings() {
+  const {volume} = soundPrefs(), r = document.getElementById('sound-volume');
+  if (r && document.activeElement !== r) r.value = String(volume);
+  soundVolumeInput(volume);
 }
 function syncSoundButton() {
   const b = document.getElementById('sound-toggle'); if (!b) return;
-  b.setAttribute('aria-pressed', String(INC.sound));
-  b.textContent = INC.sound ? '🔔 Sound on' : '🔕 Sound off';
+  const on = soundPrefs().on;
+  b.setAttribute('aria-pressed', String(on));
+  b.textContent = on ? '🔔 Sound on' : '🔕 Sound off';
 }
 
 /* ---------- dashboard severity card ---------- */
@@ -407,6 +465,8 @@ setInterval(() => {
 
 document.addEventListener('DOMContentLoaded', () => {
   syncSoundButton();
+  // browsers start audio suspended until a user gesture: resume it on the first click
+  document.addEventListener('pointerdown', () => { if (soundPrefs().on && !(SOUND.ctx && SOUND.ctx.state === 'running')) audioCtx(); }, true);
   document.getElementById('drawer-actions').addEventListener('click', drawerAction);
   document.getElementById('severity-list').addEventListener('click', e => { const b = e.target.closest('button[data-sev]'); if (b) filterIncidents(b.dataset.sev, b.dataset.day === '1'); });
   document.getElementById('view-firewall').addEventListener('click', firewallClick);
