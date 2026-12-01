@@ -1,0 +1,217 @@
+"""Task 3 / Problem 2: permanent tiers, offence persistence, app wiring, e-mail text."""
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import policy_engine
+from policy_engine import OffenceLog, PolicyActionType as A, evaluate
+from risk_engine import RiskAssessment, RiskLevel
+
+SRC = "192.168.56.101"
+
+
+@pytest.fixture(autouse=True)
+def fresh():
+    policy_engine.reset_escalation()
+    yield
+    policy_engine.reset_escalation()
+
+
+def risk(score=85.0):
+    return RiskAssessment(risk_score=score, risk_level=RiskLevel.HIGH, threat_intel_score=0.5, behavior_score=0.5,
+                          asset_criticality="MEDIUM", detection_method="rule", anomaly_score=0.1)
+
+
+def det(attack="DoS", fusion=0.80, src=SRC):
+    return SimpleNamespace(src_ip=src, dst_ip="192.168.56.1", attack_type=attack, suspected_attack_type=None,
+                           classification="ATTACK", severity="ATTACK", detected_by={"rule"}, ai_score=0.2,
+                           risk_score=fusion, is_legitimate_response=False)
+
+
+def test_first_dos_offence_is_temporary():
+    d = evaluate(risk(), det(), now=0, context={"active_block": False})
+    assert d.action is A.BLOCK and d.duration_seconds == 3600 and not d.permanent
+
+
+@pytest.mark.parametrize("engine_score, fusion, expected", [(95.0, 0.5, 95), (60.0, 0.97, 97)])
+def test_severe_dos_is_permanent(engine_score, fusion, expected):
+    d = evaluate(risk(engine_score), det(fusion=fusion), now=0, context={})
+    assert d.permanent and d.duration_seconds == 0 and d.escalated
+    assert d.reason.startswith(f"Severe DoS: risk {expected}")
+
+
+def test_repeat_offender_second_dos_within_24h_is_permanent():
+    assert not evaluate(risk(), det(), now=0, context={"active_block": False}).permanent
+    policy_engine.record_offence("DoS", SRC, now=0)
+    # still the first episode (blocked): stays temporary
+    assert not evaluate(risk(), det(), now=60, context={"active_block": True}).permanent
+    # block over; a new flood within 24 h
+    d = evaluate(risk(), det(), now=4 * 3600, context={"active_block": False})
+    assert d.permanent and d.reason.startswith("Repeat offender: 2nd DoS in 24 h")
+    policy_engine.record_offence("DoS", SRC, now=4 * 3600)
+    assert evaluate(risk(), det(), now=4 * 3600 + 5, context={"active_block": True}).permanent
+
+
+def test_offence_outside_window_does_not_count():
+    policy_engine.record_offence("DoS", SRC, now=0)
+    assert not evaluate(risk(), det(), now=86400 + 1, context={"active_block": False}).permanent
+
+
+def test_ddos_is_never_permanent():
+    for t in (0, 10, 20):
+        policy_engine.record_offence("DDoS", SRC, now=t)
+    d = evaluate(risk(99.0), det("DDoS", fusion=0.97), now=30, context={})
+    assert d.action is A.BLOCK and d.duration_seconds == 1800 and not d.permanent
+
+
+def test_multi_source_flood_disables_permanent():
+    policy_engine.record_offence("DoS", SRC, now=0)
+    d = evaluate(risk(99.0), det(fusion=0.97), now=7200, context={"multi_source_flood": True})
+    assert not d.permanent and d.duration_seconds == 3600
+
+
+def test_bruteforce_repeat_offender_permanent_and_switchable(monkeypatch):
+    policy_engine.record_offence("BruteForce", SRC, now=0)
+    d = evaluate(risk(), det("BruteForce"), now=7200, context={})
+    assert d.permanent and "2nd BruteForce" in d.reason
+    # severe risk alone never makes BruteForce permanent
+    policy_engine.reset_escalation()
+    assert not evaluate(risk(99.0), det("BruteForce", fusion=0.97), now=0, context={}).permanent
+    monkeypatch.setitem(policy_engine.RESPONSE_MATRIX["bruteforce"]["permanent"], "repeat", False)
+    policy_engine.record_offence("BruteForce", SRC, now=0)
+    assert not evaluate(risk(), det("BruteForce"), now=7200, context={}).permanent
+
+
+def test_offences_are_only_recorded_for_known_kinds():
+    policy_engine.record_offence("PortScan", SRC, now=0)
+    assert len(policy_engine.offence_log) == 0
+
+
+def test_offence_log_persists(tmp_path):
+    db = str(tmp_path / "fw.db")
+    log = OffenceLog(db_path=db)
+    log.record("DoS", SRC, now=1000.0)
+    log.flush()
+    again = OffenceLog(db_path=db)
+    assert again.count("DoS", SRC, now=2000.0, window=86400) == 1
+    assert again.count("DoS", "203.0.113.1", now=2000.0, window=86400) == 0
+
+
+def test_offence_log_is_capped():
+    log = OffenceLog(db_path="", max_sources=5)
+    for i in range(20):
+        log.record("DoS", f"10.0.0.{i}", now=1.0)
+    assert len(log) == 5
+
+
+def test_env_overrides(monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("IDPS_PERMANENT_RISK_SCORE", "80")
+    monkeypatch.setenv("IDPS_PERMANENT_BRUTEFORCE", "false")
+    monkeypatch.setenv("IDPS_PERMANENT_AFTER_REPEATS", "3")
+    mod = importlib.reload(policy_engine)
+    try:
+        assert mod.PERMANENT_TIERS["risk_score"] == 80 and mod.PERMANENT_TIERS["after_repeats"] == 3
+        assert mod.RESPONSE_MATRIX["bruteforce"]["permanent"]["repeat"] is False
+        assert mod.evaluate(risk(81.0), det(fusion=0.5), now=0, context={}).permanent
+    finally:
+        for k in ("IDPS_PERMANENT_RISK_SCORE", "IDPS_PERMANENT_BRUTEFORCE", "IDPS_PERMANENT_AFTER_REPEATS"):
+            monkeypatch.delenv(k)
+        importlib.reload(policy_engine)
+
+
+# --- e-mail text -------------------------------------------------------------
+def test_email_shows_block_times():
+    from notification_service import _format_incident_email
+
+    base = {"incident_id": "INC-1", "attack_type": "DoS", "source_ip": SRC, "blocked_at": 1_800_000_000.0,
+            "policy_reason": "DoS (ATTACK) confirmed -- block 60 min"}
+    temp = dict(base, permanent=False, expires_at=1_800_003_600.0, block_reason="DoS (ATTACK) confirmed")
+    subject, body = _format_incident_email("192.168.56.1", "HIGH", temp, "BLOCK", "BLOCKED")
+    assert "Blocked at" in body and "60 min, expires" in body and "Block reason       : DoS (ATTACK)" in body
+    perm = dict(base, permanent=True, expires_at=None, block_reason="Repeat offender: 2nd DoS in 24 h")
+    subject, body = _format_incident_email("192.168.56.1", "HIGH", perm, "BLOCK", "BLOCKED")
+    assert subject.startswith("[CHIPI-IDPS] PERMANENT block") and "PERMANENT (never expires" in body
+    assert "Repeat offender" in body
+    _, body = _format_incident_email("192.168.56.1", "HIGH", base, "NOTIFY", "ALERT_ONLY")
+    assert "Blocked at" not in body
+
+
+# --- app wiring ---------------------------------------------------------------
+@pytest.fixture()
+def app_env(monkeypatch, tmp_path):
+    import app
+    from firewall import FirewallManager
+    from incident_manager import IncidentManager
+
+    fw = FirewallManager(mode="dry_run", db_path=str(tmp_path / "fw.db"), local_ips=lambda: set(),
+                         system_ips=lambda: set(), runner=lambda a: (_ for _ in ()).throw(AssertionError(a)))
+    incidents = IncidentManager()
+    monkeypatch.setattr(app, "firewall_manager", fw)
+    monkeypatch.setattr(app, "incident_manager", incidents)
+    monkeypatch.setattr(app.ids_app, "dispatch_alert", lambda *a, **k: None)
+    monkeypatch.setattr(app.ids_app, "_ddos_targets", {})
+    monkeypatch.setattr(app.ids_app, "_flood_sources", {})
+    yield SimpleNamespace(app=app, fw=fw, incidents=incidents)
+    fw.shutdown(timeout=1)
+
+
+def _respond(env, detection, incident):
+    import risk_engine
+    return env.app.ids_app.respond(detection, risk_engine.assess(detection), incident, severity="HIGH",
+                                   protected_ip="192.168.56.1", owner_user_id=None, alert_event={})
+
+
+def _real_detection(**kw):
+    from detect import DetectionResult
+    base = dict(src_ip=SRC, dst_ip="192.168.56.1", src_port=40000, dst_port=80, protocol=6, attack_type="DoS",
+                is_attack=True, ai_score=0.3, anomaly_score=0.1, rule_score=0.9, detection_method="rule",
+                detected_by={"rule"}, severity="ATTACK", risk_score=0.85, classification="ATTACK", new_alert=True)
+    base.update(kw)
+    return DetectionResult(**base)
+
+
+def test_app_second_dos_episode_becomes_permanent(app_env):
+    det1 = _real_detection()
+    inc1, _ = app_env.incidents.ingest_detection(source_ip=SRC, attack_type="DoS", destination_ip="192.168.56.1",
+                                                 protocol=6, destination_port=80, severity="HIGH")
+    for _ in range(5):  # one flood: one offence, temporary
+        policy, fw = _respond(app_env, det1, inc1)
+    got = app_env.incidents.get(inc1.incident_id)
+    assert not policy.permanent and got["permanent"] is False
+    assert got["blocked_at"] and got["expires_at"] and 3500 < got["remaining_seconds"] <= 3600
+    assert app_env.fw.unblock_ip(SRC).status.value == "UNBLOCKED"  # first block over
+    policy, fw = _respond(app_env, det1, inc1)
+    assert policy.permanent and fw.permanent
+    got = app_env.incidents.get(inc1.incident_id)
+    assert got["permanent"] is True and got["expires_at"] is None and got["remaining_seconds"] is None
+    assert got["block_reason"].startswith("Repeat offender: 2nd DoS in 24 h")
+    (block,) = [b for b in app_env.fw.list_blocks() if b["active"]]
+    assert block["permanent"] and block["expires_at"] is None
+
+
+def test_app_flood_from_many_sources_is_never_permanent(app_env):
+    inc, _ = app_env.incidents.ingest_detection(source_ip=SRC, attack_type="DoS", destination_ip="192.168.56.1",
+                                                protocol=6, destination_port=80, severity="HIGH")
+    for i in range(4):  # several sources flooding the same target
+        _respond(app_env, _real_detection(src_ip=f"203.0.113.{i + 1}", risk_score=0.97), inc)
+    policy, _ = _respond(app_env, _real_detection(src_ip="203.0.113.9", risk_score=0.97), inc)
+    assert not policy.permanent
+
+
+def test_app_manual_permanent_block_api(monkeypatch, app_env):
+    client = app_env.app.app.test_client()
+    from tests.test_incident_firewall_api import _user_with_endpoint
+    _user_with_endpoint(app_env.app, client, monkeypatch)
+    resp = client.post("/api/firewall/block", json={"ip": "203.0.113.77", "permanent": True, "reason": "lab"})
+    assert resp.status_code == 200 and resp.get_json()["result"]["permanent"] is True
+    (block,) = [b for b in client.get("/api/firewall/blocks").get_json()["blocks"] if b["ip"] == "203.0.113.77"]
+    assert block["permanent"] and block["expires_at"] is None and block["remaining_seconds"] is None
+    assert block["blocked_at"]
+    assert client.post("/api/firewall/unblock", json={"ip": "203.0.113.77"}).get_json()["result"]["status"] \
+        == "UNBLOCKED"
+    time.sleep(0.01)

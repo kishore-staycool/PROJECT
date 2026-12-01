@@ -1084,11 +1084,12 @@ def _api_firewall_block():
     ip = _payload_ip(payload)
     if ip is None:
         return jsonify(error="a valid ip is required"), 400
+    permanent = payload.get("permanent") is True
     try:
         minutes = int(payload.get("minutes", 60))
     except (TypeError, ValueError, OverflowError):
         return jsonify(error="minutes must be an integer"), 400
-    if not 1 <= minutes <= MANUAL_BLOCK_MAX_MINUTES:
+    if not permanent and not 1 <= minutes <= MANUAL_BLOCK_MAX_MINUTES:
         return jsonify(error=f"minutes must be between 1 and {MANUAL_BLOCK_MAX_MINUTES}"), 400
     user_id = g.current_user["user_id"]
     limiter_key = f"manual-block:{user_id}"
@@ -1107,19 +1108,22 @@ def _api_firewall_block():
     if own_active >= MANUAL_BLOCK_QUOTA and not any(b["ip"] == ip and b["active"] for b in blocks):
         return jsonify(error=f"manual block quota reached ({MANUAL_BLOCK_QUOTA} active per user)"), 409
     result = firewall_manager.block_ip(
-        ip, minutes * 60, f"Manual block: {reason}",
+        ip, 0 if permanent else minutes * 60, f"Manual block: {reason}",
         incident_id=incident["incident_id"] if incident else None,
         attack_type=incident.get("attack_type") if incident else None,
         created_by=user_id,
+        permanent=permanent,
     )
     if incident and result.applied:
         incident_manager.update_outcome(
             incident["incident_id"], firewall_status=result.status.value,
             blocked_until=result.expires_at, firewall_detail=result.detail,
+            blocked_at=result.blocked_at, block_permanent=result.permanent,
+            block_reason=f"Manual block: {reason}",
         )
     AIIDPSApplication.publish_event(
         "firewall.manual_block", source_ip=ip, status=result.status.value, detail=result.detail,
-        minutes=minutes, owner_user_id=user_id,
+        minutes=None if permanent else minutes, permanent=permanent, owner_user_id=user_id,
     )
     if not result.applied:
         return jsonify(error=result.detail or result.status.value, result=result.to_dict()), 409
@@ -1221,6 +1225,8 @@ class AIIDPSApplication:
         self.detections_produced = 0
         self.incidents_created = 0
         self.incidents_updated = 0
+        self._ddos_targets: dict = {}
+        self._flood_sources: dict = {}
 
         self.last_packet_timestamp = None
         self.last_processing_error_timestamp = None
@@ -1833,7 +1839,12 @@ class AIIDPSApplication:
         severity, plus one when a block happens. Returns (policy, fw_result).
         """
         incident_id = incident.incident_id
-        policy = policy_engine.evaluate(risk, detection=detection)
+        src = getattr(detection, "src_ip", None)
+        context = {
+            "active_block": firewall_manager.is_active(src),
+            "multi_source_flood": self.multi_source_flood(detection),
+        }
+        policy = policy_engine.evaluate(risk, detection=detection, context=context)
         if policy is None:
             return None, None
         policy_action = policy.action.value
@@ -1863,8 +1874,13 @@ class AIIDPSApplication:
             fw = firewall_manager.block_ip(
                 policy.src_ip, policy.duration_seconds, policy.reason,
                 incident_id=incident_id, attack_type=policy.attack_type, protected_ip=protected_ip,
+                permanent=policy.permanent,
             )
             firewall_status = fw.status.value
+            if fw.new and not fw.upgraded and fw.applied and policy.classification == "ATTACK":
+                # One offence per new block (not per packet) feeds the permanent tier.
+                policy_engine.record_offence(policy.attack_type, policy.src_ip)
+                self.note_flood_source(detection, policy.attack_type)
         elif policy.src_ip in firewall_manager.active_ips():
             firewall_status = None  # still blocked by an earlier decision: keep that state
         else:
@@ -1883,11 +1899,14 @@ class AIIDPSApplication:
             blocked_until=fw.expires_at if fw is not None and fw.applied else None,
             escalated=policy.escalated,
             classification=policy.classification,
+            blocked_at=fw.blocked_at if fw is not None and fw.applied else None,
+            block_permanent=bool(fw is not None and fw.applied and fw.permanent),
+            block_reason=policy.reason if fw is not None and fw.applied else None,
         )
         incident_dict = incident_manager.get(incident_id) or incident.to_dict()
         record_dashboard_incident(incident_dict)
 
-        if fw is not None and fw.new:
+        if fw is not None and (fw.new or fw.upgraded):
             self.publish_event(
                 "firewall.action",
                 incident_id=incident_id,
@@ -1898,6 +1917,8 @@ class AIIDPSApplication:
                 executed=fw.status is FirewallStatus.BLOCKED,
                 detail=fw.detail,
                 expires_at=fw.expires_at,
+                permanent=fw.permanent,
+                reason=policy.reason,
                 mode=fw.mode,
                 detection_method=getattr(detection, "detection_method", "none"),
                 anomaly_score=getattr(detection, "anomaly_score", None),
@@ -2215,6 +2236,45 @@ class AIIDPSApplication:
         except Exception as exc:
             self.record_processing_failure(exc)
 
+    MULTI_SOURCE_WINDOW_SECONDS = 600.0
+    MULTI_SOURCE_MIN_SOURCES = 3
+
+    def note_flood_source(self, detection, attack_type):
+        """Remember which sources were blocked for flooding which target."""
+        target = getattr(detection, "dst_ip", None)
+        if not target or attack_type not in ("DoS", "DDoS"):
+            return
+        now = time.time()
+        with self.metrics_lock:
+            sources = self._flood_sources.setdefault(target, {})
+            sources[getattr(detection, "src_ip", None)] = now
+            if len(sources) > 256:
+                for ip in sorted(sources, key=sources.get)[:128]:
+                    sources.pop(ip, None)
+            if len(self._flood_sources) > 1024:
+                self._flood_sources.pop(next(iter(self._flood_sources)))
+
+    def multi_source_flood(self, detection) -> bool:
+        """A DDoS, or >= 3 different flooding sources, hit this target recently.
+
+        Per-source PERMANENT blocks are refused then: flood sources are
+        easily spoofed and would permanently block innocent hosts.
+        """
+        target = getattr(detection, "dst_ip", None)
+        if not target:
+            return False
+        now = time.time()
+        with self.metrics_lock:
+            if getattr(detection, "attack_type", None) == "DDoS":
+                self._ddos_targets[target] = now
+                if len(self._ddos_targets) > 1024:
+                    self._ddos_targets.pop(next(iter(self._ddos_targets)))
+            if now - self._ddos_targets.get(target, 0.0) < self.MULTI_SOURCE_WINDOW_SECONDS:
+                return True
+            recent = [t for t in self._flood_sources.get(target, {}).values()
+                      if now - t < self.MULTI_SOURCE_WINDOW_SECONDS]
+            return len(recent) >= self.MULTI_SOURCE_MIN_SOURCES
+
     def dispatch_alert(self, incident_id, severity, notify_kwargs, alert_event):
         """Send the incident e-mail on the alert worker; on success mark the
         alert as sent and publish ``alert.sent`` (same order as before)."""
@@ -2262,6 +2322,8 @@ def on_firewall_change(record: dict) -> None:
                 firewall_status=record["status"],
                 firewall_detail=record.get("detail") or "",
                 blocked_until=record.get("expires_at") if record.get("active") else None,
+                blocked_at=record.get("blocked_at") if record.get("active") else None,
+                block_permanent=bool(record.get("permanent")) if record.get("active") else None,
             )
             incident = incident_manager.get(incident_id)
             if incident:
@@ -2277,6 +2339,8 @@ def on_firewall_change(record: dict) -> None:
             detail=record.get("detail"),
             mode=record.get("mode"),
             expires_at=record.get("expires_at"),
+            permanent=bool(record.get("permanent")),
+            reason=record.get("reason"),
         )
         if (
             incident

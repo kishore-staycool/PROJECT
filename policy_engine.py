@@ -10,20 +10,34 @@ lock and capped in size. Each call to ``evaluate`` counts as one event; the
 caller decides what an event is (app.py calls it once per new detect.py alert
 for reconnaissance and HIGH_RISK detections, and per packet for ATTACKs).
 
+Permanent tier (task 3): see ``PERMANENT_TIERS``. A DoS or BruteForce ATTACK
+from a single source becomes a PERMANENT block when it is severe (risk score)
+or a repeat offence within the window. Offences (one per new block, not per
+packet) are counted per source in ``OffenceLog``, which is locked, size-capped
+and persisted in the firewall database so it survives restarts. DDoS is never
+made permanent per source (spoofed sources would permanently block innocents).
+
 The policy never changes what detect.py or risk_engine.py produce.
 """
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
+import queue
+import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
+from pathlib import Path
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
 
 from risk_engine import RiskAssessment, RiskLevel
+
+logger = logging.getLogger(__name__)
 
 
 class PolicyActionType(str, Enum):
@@ -43,6 +57,26 @@ def _env_seconds(name: str, default: float) -> float:
     except (TypeError, ValueError):
         return float(default)
     return value if value > 0 else float(default)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+# ---------------------------------------------------------------------------
+# Permanent tier (task 3). "Severe" uses the higher of risk_engine's score and
+# detect.py's own fusion score (0-100): risk_engine caps at 94 for the default
+# MEDIUM asset criticality, so a 95 threshold would otherwise never fire.
+# ---------------------------------------------------------------------------
+PERMANENT_TIERS: dict[str, Any] = {
+    "risk_score": _env_seconds("IDPS_PERMANENT_RISK_SCORE", 95.0),
+    "after_repeats": max(1, int(_env_seconds("IDPS_PERMANENT_AFTER_REPEATS", 2))),
+    "window_seconds": _env_seconds("IDPS_PERMANENT_WINDOW_SECONDS", 86400.0),
+    "bruteforce": _env_bool("IDPS_PERMANENT_BRUTEFORCE", True),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +107,8 @@ RESPONSE_MATRIX: dict[str, dict[str, Any]] = {
         "attack_types": {"DoS"}, "classification": "ATTACK",
         "action": PolicyActionType.BLOCK,
         "seconds": _env_seconds("IDPS_BLOCK_DOS_SECONDS", 3600.0),
+        # severe (risk) or repeat offender -> PERMANENT
+        "permanent": {"severe": True, "repeat": True},
     },
     "ddos": {
         "describe": "DDoS (ATTACK): each offending source, subject to the rule cap",
@@ -85,6 +121,8 @@ RESPONSE_MATRIX: dict[str, dict[str, Any]] = {
         "attack_types": {"BruteForce"}, "classification": "ATTACK",
         "action": PolicyActionType.BLOCK,
         "seconds": _env_seconds("IDPS_BLOCK_BRUTEFORCE_SECONDS", 3600.0),
+        # repeat offender -> PERMANENT (IDPS_PERMANENT_BRUTEFORCE)
+        "permanent": {"severe": False, "repeat": PERMANENT_TIERS["bruteforce"]},
     },
     "bruteforce_high_risk": {
         "describe": "BruteForce HIGH_RISK (metadata-only, capped at 0.72)",
@@ -138,6 +176,7 @@ class PolicyDecision:
     classification: Optional[str] = None
     escalated: bool = False
     rule: Optional[str] = None
+    permanent: bool = False
 
     @property
     def is_block(self) -> bool:
@@ -156,6 +195,7 @@ class PolicyDecision:
             "classification": self.classification,
             "escalated": self.escalated,
             "rule": self.rule,
+            "permanent": self.permanent,
         }
 
 
@@ -195,6 +235,152 @@ class EscalationTracker:
 
 _tracker = EscalationTracker()
 
+OFFENCE_KINDS = ("DoS", "BruteForce")
+
+
+class OffenceLog:
+    """Per-(kind, source IP) block offences, persisted in the firewall database.
+
+    An offence is recorded once per NEW block (app.py), never per packet.
+    Reads are in-memory; writes go to SQLite on a background thread.
+    """
+
+    def __init__(self, db_path: str | None = None, max_sources: int = MAX_TRACKED_SOURCES):
+        self._lock = threading.Lock()
+        self._events: OrderedDict[tuple[str, str], deque] = OrderedDict()
+        self._max = int(max_sources)
+        self._db_path = db_path
+        self._loaded = False
+        self._queue: queue.Queue = queue.Queue(maxsize=1000)
+        self._writer: threading.Thread | None = None
+
+    def _path(self) -> str | None:
+        return self._db_path if self._db_path is not None else os.getenv("IDPS_FIREWALL_DB", "data/firewall.db")
+
+    @contextlib.contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self._path(), timeout=10)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _ensure_loaded(self, now: float) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        path = self._path()
+        if not path:
+            return
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with self._connect() as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS policy_offences (kind TEXT NOT NULL, ip TEXT NOT NULL, "
+                             "ts REAL NOT NULL)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_offences_ts ON policy_offences(ts)")
+                keep = now - 7 * PERMANENT_TIERS["window_seconds"]
+                conn.execute("DELETE FROM policy_offences WHERE ts < ?", (keep,))
+                rows = conn.execute("SELECT kind, ip, ts FROM policy_offences WHERE ts >= ? ORDER BY ts",
+                                    (now - PERMANENT_TIERS["window_seconds"],)).fetchall()
+            for kind, ip, ts in rows:
+                self._append(kind, ip, ts)
+        except (sqlite3.Error, OSError):
+            logger.exception("Offence history unavailable at %s; counting in memory only", path)
+            self._db_path = ""
+
+    def _append(self, kind: str, ip: str, ts: float) -> None:
+        key = (str(kind), str(ip))
+        events = self._events.get(key)
+        if events is None:
+            events = self._events[key] = deque(maxlen=32)
+        else:
+            self._events.move_to_end(key)
+        events.append(float(ts))
+        while len(self._events) > self._max:
+            self._events.popitem(last=False)
+
+    def count(self, kind: str, ip: str, now: float, window: float) -> int:
+        with self._lock:
+            self._ensure_loaded(now)
+            events = self._events.get((str(kind), str(ip)))
+            return sum(1 for ts in events if now - ts <= window) if events else 0
+
+    def record(self, kind: str, ip: str, now: float) -> None:
+        with self._lock:
+            self._ensure_loaded(now)
+            self._append(kind, ip, now)
+            if self._path():
+                with contextlib.suppress(queue.Full):
+                    self._queue.put_nowait((str(kind), str(ip), float(now)))
+                if self._writer is None or not self._writer.is_alive():
+                    self._writer = threading.Thread(target=self._write_loop, name="offence-writer", daemon=True)
+                    self._writer.start()
+
+    def _write_loop(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=5)
+            except queue.Empty:
+                return
+            try:
+                with self._connect() as conn:
+                    conn.execute("INSERT INTO policy_offences (kind, ip, ts) VALUES (?,?,?)", item)
+            except sqlite3.Error:
+                logger.exception("Failed to persist offence %s", item)
+
+    def flush(self, timeout: float = 5.0) -> None:
+        """Wait until queued offences are written (tests / shutdown)."""
+        deadline = time.time() + timeout
+        while not self._queue.empty() and time.time() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+
+    def clear(self, reload: bool = False) -> None:
+        with self._lock:
+            self._events.clear()
+            self._loaded = not reload
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._events)
+
+
+offence_log = OffenceLog()
+
+
+def record_offence(kind: str, ip: str, now: Optional[float] = None) -> None:
+    """Called by app.py once per NEW block of a DoS / BruteForce source."""
+    if kind in OFFENCE_KINDS and ip:
+        offence_log.record(kind, ip, time.time() if now is None else float(now))
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def _permanent_reason(rule: str, attack_type: str, src_ip: Optional[str], risk: RiskAssessment, detection,
+                      now: float, context: dict) -> Optional[str]:
+    """Why this block must be PERMANENT, or None for the row's temporary block."""
+    tier = RESPONSE_MATRIX[rule].get("permanent") or {}
+    if not src_ip or context.get("multi_source_flood"):
+        return None  # several sources hit this target: per-source permanent blocks are unsafe
+    if tier.get("severe"):
+        score = max(float(risk.risk_score or 0.0), float(getattr(detection, "risk_score", 0.0) or 0.0) * 100.0)
+        if score >= PERMANENT_TIERS["risk_score"]:
+            return f"Severe {attack_type}: risk {score:.0f}"
+    if tier.get("repeat"):
+        window = PERMANENT_TIERS["window_seconds"]
+        prior = offence_log.count(attack_type, src_ip, now, window)
+        # While this source is already blocked, this packet belongs to the
+        # offence that block recorded; otherwise it starts a new one.
+        n = prior if context.get("active_block") else prior + 1
+        if n >= PERMANENT_TIERS["after_repeats"]:
+            hours = window / 3600
+            span = f"{hours:.0f} h" if hours >= 1 else f"{window / 60:.0f} min"
+            return f"Repeat offender: {_ordinal(n)} {attack_type} in {span}"
+    return None
+
 
 def _classification(detection) -> str:
     classification = str(getattr(detection, "classification", "") or "").upper()
@@ -226,11 +412,17 @@ def evaluate(
     risk: RiskAssessment,
     detection: Optional[Any] = None,
     now: Optional[float] = None,
+    context: Optional[dict] = None,
 ) -> Optional[PolicyDecision]:
-    """Decide the response for one detection event (see RESPONSE_MATRIX)."""
+    """Decide the response for one detection event (see RESPONSE_MATRIX).
+
+    ``context`` (from app.py): ``active_block`` -- the source is blocked right
+    now; ``multi_source_flood`` -- a DDoS was seen against this target recently.
+    """
     if risk is None:
         return None
     now = time.time() if now is None else float(now)
+    context = context or {}
     m = RESPONSE_MATRIX
     classification = _classification(detection) if detection is not None else "NORMAL"
     attack_type = _attack_type(detection) if detection is not None else None
@@ -239,12 +431,14 @@ def evaluate(
     sources = _sources(detection) if detection is not None else set()
 
     def decide(rule: str, action: PolicyActionType, seconds: float, reason: str,
-               escalated: bool = False) -> PolicyDecision:
+               escalated: bool = False, permanent: bool = False) -> PolicyDecision:
         return PolicyDecision(
-            action=action, duration_seconds=float(seconds if action in BLOCK_ACTIONS else 0.0),
+            action=action,
+            duration_seconds=0.0 if permanent else float(seconds if action in BLOCK_ACTIONS else 0.0),
             reason=reason, detection_method=risk.detection_method, anomaly_score=risk.anomaly_score,
             src_ip=src_ip, dst_ip=getattr(detection, "dst_ip", None) if detection is not None else None,
             attack_type=attack_type, classification=classification, escalated=escalated, rule=rule,
+            permanent=permanent,
         )
 
     def alert_or_log(rule: str, label: str) -> PolicyDecision:
@@ -290,6 +484,10 @@ def evaluate(
             why = (f"AI confidence {ai:.2f} < {gate['min_ai_confidence']:.2f}" if ai < gate["min_ai_confidence"]
                    else "no non-AI source agrees")
             return decide(rule, row["action"], 0, f"{attack_type}: alert only ({why})")
+        if "permanent" in row:
+            why = _permanent_reason(rule, attack_type, src_ip, risk, detection, now, context)
+            if why:
+                return decide(rule, row["action"], 0, f"{why} -- permanent block", escalated=True, permanent=True)
         minutes = int(row["seconds"] // 60)
         return decide(rule, row["action"], row["seconds"], f"{row['describe']} confirmed -- block {minutes} min")
 
@@ -297,8 +495,9 @@ def evaluate(
 
 
 def reset_escalation() -> None:
-    """Forget all escalation counters (tests / operator reset)."""
+    """Forget all escalation counters and offences in memory (tests / operator reset)."""
     _tracker.clear()
+    offence_log.clear()
 
 
 class _PolicyEngine:
@@ -308,8 +507,12 @@ class _PolicyEngine:
 
     @staticmethod
     def evaluate(risk: RiskAssessment, detection: Optional[Any] = None,
-                 now: Optional[float] = None) -> Optional[PolicyDecision]:
-        return evaluate(risk, detection=detection, now=now)
+                 now: Optional[float] = None, context: Optional[dict] = None) -> Optional[PolicyDecision]:
+        return evaluate(risk, detection=detection, now=now, context=context)
+
+    @staticmethod
+    def record_offence(kind: str, ip: str, now: Optional[float] = None) -> None:
+        record_offence(kind, ip, now)
 
     @staticmethod
     def reset() -> None:

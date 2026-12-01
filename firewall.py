@@ -713,7 +713,9 @@ class FirewallManager:
             return self._remember(self._result(record, new=True), now)
         self._dirty[record.block_id] = record
         logger.info("Upgrading %s block for %s to a real firewall rule", previous, record.ip)
-        return self._result(record, new=True)
+        result = self._result(record, new=True)
+        result.upgraded = True  # same offence, now enforced
+        return result
 
     def unblock_ip(self, ip: str) -> BlockResult:
         canonical = canonical_ip(ip)
@@ -762,6 +764,13 @@ class FirewallManager:
                 items += self._history
             items = sorted(items, key=lambda r: r.updated_at or r.created_at, reverse=True)
             return [r.to_dict(now) for r in items]
+
+    def is_active(self, ip: str | None) -> bool:
+        """True while ``ip`` holds an active (or pending / dry-run) block."""
+        if not ip:
+            return False
+        with self._lock:
+            return ip in self._active
 
     def active_ips(self) -> set[str]:
         with self._lock:

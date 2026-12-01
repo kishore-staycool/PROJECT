@@ -6,6 +6,7 @@ This module sends email notifications for security incidents.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict
@@ -13,6 +14,32 @@ from typing import Any, Callable, Dict
 from email_verification import smtp_send, verification_email_configured
 
 logger = logging.getLogger(__name__)
+
+
+def _fmt_time(value) -> str:
+    try:
+        return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "N/A"
+
+
+def _block_text(incident: Dict[str, Any], firewall_status: str) -> str:
+    """Block times for the e-mail: blocked at, duration / PERMANENT, expiry, reason."""
+    if not incident.get("blocked_at") or str(firewall_status).upper() not in ("BLOCKED", "DRY_RUN", "PENDING"):
+        return ""
+    if incident.get("permanent"):
+        span = "PERMANENT (never expires; unblock from the Firewall page)"
+    else:
+        expires = incident.get("expires_at") or incident.get("blocked_until")
+        try:
+            minutes = round((float(expires) - float(incident["blocked_at"])) / 60)
+            span = f"{minutes} min, expires {_fmt_time(expires)}"
+        except (TypeError, ValueError):
+            span = f"expires {_fmt_time(expires)}"
+    reason = incident.get("block_reason") or incident.get("policy_reason") or "N/A"
+    return (f"Blocked at         : {_fmt_time(incident['blocked_at'])}\n"
+            f"Block duration     : {span}\n"
+            f"Block reason       : {reason}\n")
 
 
 def _format_incident_email(
@@ -30,7 +57,10 @@ def _format_incident_email(
     risk_score = incident.get("risk_score", "N/A")
     timestamp = incident.get("last_seen") or incident.get("timestamp") or incident.get("created_at") or "N/A"
 
+    block_line = _block_text(incident, firewall_status)
     subject = f"[CHIPI-IDPS] {severity} alert: {attack_type} on {protected_ip}"
+    if block_line and incident.get("permanent"):
+        subject = f"[CHIPI-IDPS] PERMANENT block: {attack_type} from {src_ip}"
     body = f"""CHIPI-IDPS Security Alert
 
 Protected endpoint : {protected_ip}
@@ -41,7 +71,7 @@ Destination IP     : {dst_ip}
 Risk score         : {risk_score}
 Policy action      : {policy_action}
 Firewall status    : {firewall_status}
-Incident ID        : {incident_id}
+{block_line}Incident ID        : {incident_id}
 Last seen          : {timestamp}
 
 This is an automated notification from your CHIPI-IDPS deployment.

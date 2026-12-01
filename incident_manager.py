@@ -102,10 +102,22 @@ class Incident:
     policy_reason: str | None = None
     escalated: bool = False
     block_alert_sent: bool = False
+    # --- block times (task 3) ---
+    blocked_at: float | None = None
+    block_permanent: bool = False
+    block_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = dict(self.__dict__)
         data["detection_methods"] = sorted(self.detection_methods)
+        # API view of the block: expires_at is null when permanent.
+        live = self.firewall_status in ("BLOCKED", "DRY_RUN", "PENDING")
+        data["permanent"] = bool(self.block_permanent)
+        data["expires_at"] = None if self.block_permanent else self.blocked_until
+        if self.block_permanent or not live or not self.blocked_until:
+            data["remaining_seconds"] = None
+        else:
+            data["remaining_seconds"] = max(0.0, self.blocked_until - time.time())
         return data
 
     def copy(self) -> "Incident":
@@ -123,7 +135,7 @@ _COLUMNS = (
     "destination_port", "alert_sent", "alert_sent_severity", "anomaly_score", "detection_method",
     "protected_ip", "classification", "previous_incident_id", "resolved_at", "resolution",
     "reopened_at", "blocked_until", "firewall_detail", "policy_reason", "escalated",
-    "block_alert_sent",
+    "block_alert_sent", "blocked_at", "block_permanent", "block_reason",
 )
 # Columns added after the first schema; ALTER TABLE adds any that are missing.
 _ADDED_COLUMNS = {
@@ -131,7 +143,7 @@ _ADDED_COLUMNS = {
     "classification": "TEXT", "previous_incident_id": "TEXT", "resolved_at": "REAL",
     "resolution": "TEXT", "reopened_at": "REAL", "blocked_until": "REAL",
     "firewall_detail": "TEXT", "policy_reason": "TEXT", "escalated": "INTEGER",
-    "block_alert_sent": "INTEGER",
+    "block_alert_sent": "INTEGER", "blocked_at": "REAL", "block_permanent": "INTEGER", "block_reason": "TEXT",
 }
 _UPSERT_SQL = (
     f"INSERT INTO incidents ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))}) "
@@ -152,7 +164,8 @@ def _row_values(incident: Incident) -> tuple:
         incident.classification, incident.previous_incident_id, incident.resolved_at,
         incident.resolution, incident.reopened_at, incident.blocked_until,
         incident.firewall_detail, incident.policy_reason, int(bool(incident.escalated)),
-        int(bool(incident.block_alert_sent)),
+        int(bool(incident.block_alert_sent)), incident.blocked_at, int(bool(incident.block_permanent)),
+        incident.block_reason,
     )
 
 
@@ -173,6 +186,8 @@ def _incident_from_row(data: dict[str, Any]) -> Incident:
         reopened_at=data.get("reopened_at"), blocked_until=data.get("blocked_until"),
         firewall_detail=data.get("firewall_detail"), policy_reason=data.get("policy_reason"),
         escalated=bool(data.get("escalated")), block_alert_sent=bool(data.get("block_alert_sent")),
+        blocked_at=data.get("blocked_at"), block_permanent=bool(data.get("block_permanent")),
+        block_reason=data.get("block_reason"),
     )
 
 
@@ -561,7 +576,8 @@ class IncidentManager:
                        firewall_status: str | None = None, status: str | None = None,
                        blocked_until: float | None = None, firewall_detail: str | None = None,
                        policy_reason: str | None = None, escalated: bool | None = None,
-                       classification: str | None = None) -> bool:
+                       classification: str | None = None, blocked_at: float | None = None,
+                       block_permanent: bool | None = None, block_reason: str | None = None) -> bool:
         with self._lock:
             incident = self._incidents.get(incident_id)
             if incident is None:
@@ -584,6 +600,12 @@ class IncidentManager:
                 incident.firewall_detail = str(firewall_detail) or None
             if blocked_until is not None:
                 incident.blocked_until = float(blocked_until)
+            if blocked_at is not None and incident.blocked_at is None:
+                incident.blocked_at = float(blocked_at)
+            if block_permanent:
+                incident.block_permanent = True
+            if block_reason:
+                incident.block_reason = str(block_reason)[:300]
             if escalated:
                 incident.escalated = True
             if classification and incident.classification != "ATTACK":

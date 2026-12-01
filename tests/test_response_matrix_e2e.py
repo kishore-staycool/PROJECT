@@ -124,8 +124,8 @@ def test_ddos_blocks_each_offending_source(pipeline, monkeypatch):
     decisions = Counter()
     real = app.policy_engine.evaluate
 
-    def spy(risk, detection=None, now=None):
-        decision = real(risk, detection=detection, now=now)
+    def spy(risk, detection=None, now=None, context=None):
+        decision = real(risk, detection=detection, now=now, context=context)
         decisions[(decision.attack_type, decision.action.value, decision.duration_seconds)] += 1
         return decision
 
