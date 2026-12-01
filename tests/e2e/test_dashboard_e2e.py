@@ -256,7 +256,23 @@ def test_risk_chart_markers_and_permanent_block(server):
         expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)
 
         # two floods 5 (simulated) minutes apart: the second one is a repeat offence
-        assert page.request.post(server + "/__test__/scenario?name=dos-repeat").status == 200
+        # Let an earlier test's replay finish, then start from a clean detection state:
+        # after a long flood history detect.py's adaptive baselines may not flag a
+        # further flood (recorded in CHANGES_3.md); /api/detection/reset is the
+        # operator's way to clear them.
+        page.wait_for_timeout(1000)
+        page.wait_for_function(
+            "async () => { const j = await (await fetch('/__test__/outbox')).json();"
+            " const n = (j.replayed || []).length; await new Promise(r => setTimeout(r, 2500));"
+            " const k = await (await fetch('/__test__/outbox')).json(); return (k.replayed || []).length === n; }",
+            timeout=120000, polling=1000)
+        assert page.request.post(server + "/api/detection/reset").status == 200
+        for _ in range(60):  # capture starts asynchronously after endpoint registration
+            if page.request.post(server + "/__test__/scenario?name=dos-repeat").status == 200:
+                break
+            page.wait_for_timeout(1000)
+        else:
+            raise AssertionError("capture never started")
         page.wait_for_function(
             "async () => { const r = await fetch('/__test__/outbox'); const j = await r.json();"
             " return (j.replayed || []).some(x => x.name === 'dos-repeat'); }", timeout=240000, polling=2000)
