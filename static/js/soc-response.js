@@ -5,7 +5,7 @@
 'use strict';
 const SEVS = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
 const SEV_COLOR = {CRITICAL: '#ef4444', HIGH: '#f97316', MEDIUM: '#eab308', LOW: '#38bdf8'};
-const INC = {status: 'active', sev: '', type: '', q: '', since: null, rows: new Map(), primed: false,
+const INC = {status: 'active', sev: '', type: '', q: '', since: null, until: null, rows: new Map(), primed: false,
   drawerId: null, drawerSig: '', seenSev: null, seenBlocks: null, sound: false, audio: null, types: ''};
 try { INC.sound = localStorage.getItem('chipi.sound') === 'on'; } catch (_) { INC.sound = false; }
 
@@ -31,13 +31,33 @@ const FW_LABEL = {BLOCKED: 'BLOCKED', DRY_RUN: 'DRY-RUN', ALERT_ONLY: 'ALERT ONL
 const FW_CLASS = {BLOCKED: 'fw-blocked', DRY_RUN: 'fw-dry', ALERT_ONLY: 'fw-alert', FAILED: 'fw-failed',
   EXPIRED: 'fw-muted', UNBLOCKED: 'fw-muted', PENDING: 'fw-pending', SKIPPED_PROTECTED: 'fw-muted',
   CAP_REACHED: 'fw-failed', NOT_APPLICABLE: 'fw-alert', NOT_BLOCKED: 'fw-alert'};
-function fwBadge(status, detail, until) {
+/* fwBadge(status, detail, until, permanent): live blocks show a countdown
+   (switches to EXPIRED at zero) or a PERMANENT tag. */
+function fwBadge(status, detail, until, permanent) {
   const s = String(status || 'ALERT_ONLY').toUpperCase();
-  const live = (s === 'BLOCKED' || s === 'DRY_RUN' || s === 'PENDING') && Number(until) > Date.now() / 1000;
+  const active = s === 'BLOCKED' || s === 'DRY_RUN' || s === 'PENDING';
+  const live = active && !permanent && Number(until) > Date.now() / 1000;
   const cd = live ? ` <span class="cd" data-until="${Number(until)}">${fmtLeft(Number(until) - Date.now() / 1000)}</span>` : '';
+  const perm = active && permanent ? ' <span class="perm-tag">PERMANENT</span>' : '';
   const tip = detail ? ` title="${esc(detail)}"` : '';
-  return `<span class="badge ${FW_CLASS[s] || 'fw-muted'}"${tip}>${esc(FW_LABEL[s] || s)}${cd}</span>`;
+  return `<span class="badge ${FW_CLASS[s] || 'fw-muted'}"${tip}>${esc(FW_LABEL[s] || s)}${cd}${perm}</span>`;
 }
+function fmtDuration(sec, permanent) {
+  if (permanent) return 'Permanent';
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s <= 0) return '—';
+  return s >= 3600 ? `${+(s / 3600).toFixed(1)} h` : `${Math.round(s / 60)} min`;
+}
+/* "blocked 14:02 · 60 min · until 15:02 · reason" for tooltips and toasts */
+function blockSummary(b) {
+  const at = b.blocked_at ? tmShort(b.blocked_at) : null;
+  const dur = b.permanent ? 'PERMANENT'
+    : (b.blocked_at && b.expires_at ? fmtDuration(b.expires_at - b.blocked_at) : fmtDuration(b.duration_seconds));
+  return [at && `blocked ${at}`, dur, !b.permanent && b.expires_at ? `until ${tmShort(b.expires_at)}` : null,
+    b.block_reason || b.reason || null].filter(Boolean).join(' · ');
+}
+/* remaining_seconds changes on every poll; strip it so render-on-change stays quiet */
+function stripVolatile(list) { for (const x of list || []) delete x.remaining_seconds; }
 function fwLabel(x) { const s = String(x.firewall_status || x.status || '').toUpperCase(); return FW_LABEL[s] || 'ALERT ONLY'; }
 
 /* ---------- polling hooks (called from the inline poller) ---------- */
@@ -56,6 +76,7 @@ function socReset() {
 /* new HIGH/CRITICAL incidents and new blocks -> toast (+ optional sound) */
 function socAfterPoll() {
   const inc = APP.incidents || [], blocks = APP.blocks || [];
+  stripVolatile(inc); stripVolatile(blocks);
   if (INC.seenSev === null) {
     INC.seenSev = new Map(inc.map(x => [x.incident_id, String(x.severity).toUpperCase()]));
     INC.seenBlocks = new Set(blocks.map(b => b.block_id || `${b.ip}|${b.created_at}`));
@@ -77,7 +98,8 @@ function socAfterPoll() {
     INC.seenBlocks.add(key);
     const s = String(b.status).toUpperCase();
     if (['BLOCKED', 'DRY_RUN', 'PENDING'].includes(s) && alerts < 5) {
-      toast(s === 'DRY_RUN' ? 'Would block (dry run)' : 'Firewall block', `${b.ip} · ${b.reason || ''}`, 'error');
+      const title = b.permanent ? 'PERMANENT block' : s === 'DRY_RUN' ? 'Would block (dry run)' : 'Firewall block';
+      toast(title, `${b.ip} · ${blockSummary(b)}`, 'error');
       alerts++;
     }
   }
@@ -139,7 +161,7 @@ function renderSeverityCard() {
     SEVS.map(k => `<div class="sev-line"><span class="sev-name"><i style="background:${SEV_COLOR[k]}"></i>${k}</span>${cell(k, s.active[k] || 0, false)}${cell(k, s.last_24h[k] || 0, true)}</div>`).join('');
 }
 function filterIncidents(sev, lastDay) {
-  INC.sev = sev || ''; INC.status = lastDay ? 'all' : 'active'; INC.since = lastDay ? Date.now() / 1000 - 86400 : null;
+  INC.sev = sev || ''; INC.status = lastDay ? 'all' : 'active'; INC.since = lastDay ? Date.now() / 1000 - 86400 : null; INC.until = null;
   syncIncidentControls(); navigate('incidents');
 }
 
@@ -156,7 +178,11 @@ function ensureIncidentSkeleton() {
 function syncIncidentControls() {
   const set = (id, v) => { const e = document.getElementById(id); if (e && e.value !== v) e.value = v; };
   set('inc-status', INC.status); set('inc-sev', INC.sev); set('inc-type', INC.type); set('inc-q', INC.q);
-  const chip = document.getElementById('inc-since-chip'); if (chip) chip.classList.toggle('hidden', !INC.since);
+  const chip = document.getElementById('inc-since-chip');
+  if (chip) {
+    chip.classList.toggle('hidden', !INC.since);
+    chip.firstChild.textContent = INC.until ? `${tmShort(INC.since)} – ${tmShort(INC.until)} ` : 'Last 24 h ';
+  }
 }
 function onIncidentFilter() {
   const before = INC.status;
@@ -164,18 +190,19 @@ function onIncidentFilter() {
   INC.sev = document.getElementById('inc-sev').value;
   INC.type = document.getElementById('inc-type').value;
   INC.q = document.getElementById('inc-q').value.trim();
-  if (INC.status !== before) { INC.since = null; syncIncidentControls(); refreshAll(); }
+  if (INC.status !== before) { INC.since = null; INC.until = null; syncIncidentControls(); refreshAll(); }
   renderIncidentsView(true);
 }
-function clearSince() { INC.since = null; syncIncidentControls(); refreshAll(); }
+function clearSince() { INC.since = null; INC.until = null; syncIncidentControls(); refreshAll(); }
 function incidentMatches(x) {
   if (INC.sev && String(x.severity).toUpperCase() !== INC.sev) return false;
   if (INC.type && x.attack_type !== INC.type) return false;
+  if (INC.until && Number(x.first_seen) > INC.until) return false;  // chart bucket: overlapping incidents
   if (INC.q) { const q = INC.q.toLowerCase(); if (![x.source_ip, x.destination_ip, x.protected_ip, x.incident_id].some(v => String(v || '').toLowerCase().includes(q))) return false; }
   return true;
 }
 function incidentSig(x) {
-  return JSON.stringify([x.status, x.severity, x.risk_score, x.policy_action, x.escalated, x.firewall_status, x.firewall_detail, x.blocked_until, x.last_seen, x.classification, x.attack_type]);
+  return JSON.stringify([x.status, x.severity, x.risk_score, x.policy_action, x.escalated, x.firewall_status, x.firewall_detail, x.blocked_until, x.last_seen, x.classification, x.attack_type, x.permanent, x.blocked_at, x.block_reason]);
 }
 function tmShort(v) {
   const d = new Date(Number(v) * 1000);
@@ -185,7 +212,7 @@ function tmShort(v) {
 const CLASS_SHORT = {RECONNAISSANCE: 'RECON', HIGH_RISK: 'HIGH RISK'};
 function incidentRowHtml(x) {
   const cls = x.classification || '—';
-  return `<td title="${esc(tm(x.last_seen || x.first_seen))}">${tmShort(x.last_seen || x.first_seen)}</td><td class="mono">${esc(x.source_ip)}</td><td class="mono">${esc(x.protected_ip || x.destination_ip)}${x.destination_port ? `<span class="muted">:${esc(x.destination_port)}</span>` : ''}</td><td>${esc(x.attack_type)}</td><td title="${esc(cls)}">${esc(CLASS_SHORT[cls] || cls)}</td><td>${badge(x.severity)}</td><td>${risk(x.risk_score)}</td><td>${actionHtml(x)}</td><td>${fwBadge(x.firewall_status, x.firewall_detail, x.blocked_until)}</td><td>${badge(x.status || 'ACTIVE', x.status === 'RESOLVED' ? 'unknown' : 'info')}</td>`;
+  return `<td title="${esc(tm(x.last_seen || x.first_seen))}">${tmShort(x.last_seen || x.first_seen)}</td><td class="mono">${esc(x.source_ip)}</td><td class="mono">${esc(x.protected_ip || x.destination_ip)}${x.destination_port ? `<span class="muted">:${esc(x.destination_port)}</span>` : ''}</td><td>${esc(x.attack_type)}</td><td title="${esc(cls)}">${esc(CLASS_SHORT[cls] || cls)}</td><td>${badge(x.severity)}</td><td>${risk(x.risk_score)}</td><td>${actionHtml(x)}</td><td${x.blocked_at ? ` title="${esc(blockSummary(x))}"` : ''}>${fwBadge(x.firewall_status, x.firewall_detail, x.expires_at ?? x.blocked_until, x.permanent)}</td><td>${badge(x.status || 'ACTIVE', x.status === 'RESOLVED' ? 'unknown' : 'info')}</td>`;
 }
 function renderIncidentsView(force) {
   ensureIncidentSkeleton();
@@ -254,6 +281,18 @@ function closeDrawer() {
   const back = INC.lastFocus; INC.drawerId = null; INC.lastFocus = null;
   if (back && document.contains(back)) back.focus();
 }
+/* ③ blocked -> ④ expires | ended, for the drawer timeline */
+function blockTimeline(x) {
+  if (!x.blocked_at) return [];
+  const row = (k, v) => `<li><span class="k">${k}</span><span class="v">${v}</span></li>`;
+  const live = ['BLOCKED', 'DRY_RUN', 'PENDING'].includes(String(x.firewall_status).toUpperCase());
+  const dur = x.permanent ? '<span class="perm-tag">PERMANENT</span>' : esc(fmtDuration((x.expires_at || x.blocked_until) - x.blocked_at));
+  const out = [row('③ Blocked', `${tm(x.blocked_at)} · ${dur}${x.block_reason ? `<div class="muted" style="margin-top:4px">${esc(x.block_reason)}</div>` : ''}`)];
+  if (x.permanent && live) out.push(row('④ Expires', 'Never (permanent; unblock to remove)'));
+  else if (live) out.push(row('④ Expires', `${tm(x.expires_at || x.blocked_until)} · <span class="mono" data-until="${Number(x.expires_at || x.blocked_until)}">${fmtLeft((x.expires_at || x.blocked_until) - Date.now() / 1000)}</span> left`));
+  else out.push(row('④ Ended', `${esc(FW_LABEL[String(x.firewall_status).toUpperCase()] || x.firewall_status || '—')}`));
+  return out;
+}
 function refreshDrawer() {
   if (!INC.drawerId) return;
   const x = findIncident(INC.drawerId); if (!x) return;
@@ -267,15 +306,15 @@ function refreshDrawer() {
   const row = (k, v) => `<li><span class="k">${k}</span><span class="v">${v}</span></li>`;
   const ai = x.ai_confidence === null || x.ai_confidence === undefined ? '—' : Number(x.ai_confidence).toFixed(2);
   document.getElementById('drawer-body').innerHTML = `<ul class="timeline">${[
-    row('First seen', tm(x.first_seen)), row('Last seen', tm(x.last_seen)),
+    row('① Detected', tm(x.first_seen)), row('Last seen', tm(x.last_seen)),
     row('Packets / flows', `${esc(x.packet_count)} / ${esc(x.flow_count)}`),
     row('Classification', esc(x.classification || '—')), row('Severity', badge(x.severity)),
     row('Risk score', risk(x.risk_score)),
     row('Detection sources', esc((x.detection_methods || []).join(', ') || x.detection_method || '—')),
     row('AI confidence', ai),
-    row('Policy decision', `${actionHtml(x)}${x.policy_reason ? `<div class="muted" style="margin-top:4px">${esc(x.policy_reason)}</div>` : ''}`),
-    row('Firewall result', `${fwBadge(x.firewall_status, x.firewall_detail, x.blocked_until)}${x.firewall_detail ? `<div class="muted" style="margin-top:4px">${esc(x.firewall_detail)}</div>` : ''}`),
-    x.blocked_until ? row('Blocked until', tm(x.blocked_until)) : '',
+    row('② Policy decision', `${actionHtml(x)}${x.policy_reason ? `<div class="muted" style="margin-top:4px">${esc(x.policy_reason)}</div>` : ''}`),
+    row('Firewall result', `${fwBadge(x.firewall_status, x.firewall_detail, x.expires_at ?? x.blocked_until, x.permanent)}${x.firewall_detail ? `<div class="muted" style="margin-top:4px">${esc(x.firewall_detail)}</div>` : ''}`),
+    ...blockTimeline(x),
     x.previous_incident_id ? row('Continues', `<span class="mono">${esc(x.previous_incident_id)}</span>`) : '',
     x.resolved_at ? row('Resolved', `${tm(x.resolved_at)} (${esc(x.resolution || 'manual')})`) : '',
   ].join('')}</ul>`;
@@ -284,7 +323,7 @@ function refreshDrawer() {
     ? `<button class="btn btn-sm" data-act="resolve">Resolve</button>`
     : `<button class="btn btn-sm" data-act="reopen">Reopen</button>`);
   if (blk) act.push(`<button class="btn btn-sm" data-act="unblock">Unblock ${esc(x.source_ip)}</button>`);
-  else act.push(`<label class="sr-only" for="drawer-min">Block duration</label><select id="drawer-min"><option value="15">15 min</option><option value="60" selected>60 min</option><option value="240">4 h</option><option value="1440">24 h</option></select><button class="btn btn-sm btn-danger" data-act="block">Block ${esc(x.source_ip)}</button>`);
+  else act.push(`<label class="sr-only" for="drawer-min">Block duration</label><select id="drawer-min"><option value="15">15 min</option><option value="60" selected>60 min</option><option value="240">4 h</option><option value="1440">24 h</option><option value="permanent">Permanent</option></select><button class="btn btn-sm btn-danger" data-act="block">Block ${esc(x.source_ip)}</button>`);
   if (fw.mode === 'dry_run') act.push('<span class="inc-count">Dry-run mode: blocks are recorded only</span>');
   if (fw.mode === 'off') act.push('<span class="inc-count">Firewall mode off: alert only</span>');
   document.getElementById('drawer-actions').innerHTML = act.join('');
@@ -301,8 +340,8 @@ async function drawerAction(e) {
       toast(b.dataset.act === 'resolve' ? 'Incident resolved' : 'Incident reopened', x.incident_id, 'success');
     }
     else if (b.dataset.act === 'block') {
-      const minutes = Number(document.getElementById('drawer-min').value) || 60;
-      const r = await api('/api/firewall/block', {method: 'POST', body: {ip: x.source_ip, minutes, reason: `from incident ${x.incident_id}`, incident_id: x.incident_id}});
+      const choice = document.getElementById('drawer-min').value, permanent = choice === 'permanent';
+      const r = await api('/api/firewall/block', {method: 'POST', body: {ip: x.source_ip, minutes: permanent ? 60 : Number(choice) || 60, permanent, reason: `from incident ${x.incident_id}`, incident_id: x.incident_id}});
       toast(r.result.status === 'DRY_RUN' ? 'Would block (dry run)' : 'Block requested', `${x.source_ip}: ${r.result.status}`, 'success');
     } else if (b.dataset.act === 'unblock') { const r = await api('/api/firewall/unblock', {method: 'POST', body: {ip: x.source_ip}}); toast('Unblock requested', `${x.source_ip}: ${r.result.status}`, 'success'); }
     INC.drawerSig = ''; refreshAll();
@@ -311,6 +350,7 @@ async function drawerAction(e) {
 }
 
 /* ---------- firewall view ---------- */
+const FW = {sortDir: 1};
 function renderFirewallView() {
   const fw = APP.fw || {}, blocks = APP.blocks || [];
   const mode = fw.mode || 'unknown';
@@ -318,28 +358,35 @@ function renderFirewallView() {
     dry_run: ['DRY-RUN', 'Blocks are recorded as "would block"; Windows Firewall is never changed.'],
     off: ['OFF', 'The firewall is never used; detections only alert.']}[mode] || ['UNKNOWN', 'Firewall status unavailable.'];
   document.getElementById('fw-banner').className = `fw-banner ${mode}`;
-  document.getElementById('fw-banner').innerHTML = `<div><strong>MODE: ${banner[0]}</strong><p>${banner[1]} Set IDPS_FIREWALL_MODE in .env and restart to change it.</p></div><div class="fw-stats"><span>Active rules <b>${esc(fw.active_rules ?? '—')}</b> / <b>${esc(fw.cap ?? '—')}</b></span><span>Administrator <b>${fw.elevated ? 'yes' : 'no'}</b></span><span>Queue <b>${esc(fw.queue_depth ?? 0)}</b></span></div>`;
+  document.getElementById('fw-banner').innerHTML = `<div><strong>MODE: ${banner[0]}</strong><p>${banner[1]} Source: <span class="mono">${esc(fw.mode_source || 'unknown')}</span>. Set IDPS_FIREWALL_MODE in .env and restart to change it.</p></div><div class="fw-stats"><span>Active rules <b>${esc(fw.active_rules ?? '—')}</b> / <b>${esc(fw.cap ?? '—')}</b></span><span>Administrator <b>${fw.elevated ? 'yes' : 'no'}</b></span><span>Queue <b>${esc(fw.queue_depth ?? 0)}</b></span></div>`;
   const admin = document.getElementById('fw-admin');
   admin.classList.toggle('hidden', !(mode === 'enforce' && fw.elevated === false));
   document.getElementById('fw-note').textContent = `${fw.ddos_note || ''}${(fw.allowlist || []).length ? ` Allowlist: ${fw.allowlist.join(', ')}.` : ''}`;
   const now = Date.now() / 1000;
-  const active = blocks.filter(b => b.active), done = blocks.filter(b => !b.active).slice(0, 50);
-  document.getElementById('fw-active').innerHTML = active.length ? `<div class="table-wrap"><table><thead><tr><th>IP</th><th>Status</th><th>Remaining</th><th>Reason</th><th>Incident</th><th>Mode</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>${active.map(b => `<tr><td class="mono">${esc(b.ip)}</td><td>${fwBadge(b.status, b.detail)}</td><td class="mono"><span data-until="${Number(b.expires_at)}">${fmtLeft(Number(b.expires_at) - now)}</span></td><td style="white-space:normal;max-width:320px">${esc(b.reason)}</td><td class="mono">${b.incident_id ? `<a href="#" data-inc="${esc(b.incident_id)}">${esc(b.incident_id)}</a>` : '—'}</td><td>${esc(b.mode)}</td><td>${tm(b.created_at)}</td><td><button class="btn btn-sm" data-unblock="${esc(b.ip)}">Unblock</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No active blocks</div>';
-  document.getElementById('fw-history').innerHTML = done.length ? `<div class="table-wrap"><table><thead><tr><th>IP</th><th>Result</th><th>Detail</th><th>Incident</th><th>Updated</th></tr></thead><tbody>${done.map(b => `<tr><td class="mono">${esc(b.ip)}</td><td>${fwBadge(b.status, b.detail)}</td><td style="white-space:normal;max-width:380px">${esc(b.detail || '—')}</td><td class="mono">${esc(b.incident_id || '—')}</td><td>${tm(b.updated_at || b.created_at)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No finished blocks yet</div>';
+  const done = blocks.filter(b => !b.active).slice(0, 50);
+  // sortable by remaining time; permanent blocks sort as "longest"
+  const left = b => (b.permanent ? Infinity : Number(b.expires_at) - now);
+  const active = blocks.filter(b => b.active).sort((a, b) => FW.sortDir * (left(a) - left(b) || 0));
+  const arrow = FW.sortDir > 0 ? '▲' : '▼';
+  document.getElementById('fw-active').innerHTML = active.length ? `<div class="table-wrap"><table id="fw-active-table"><thead><tr><th>IP</th><th>Status</th><th>Blocked at</th><th>Duration</th><th>Expires at</th><th aria-sort="${FW.sortDir > 0 ? 'ascending' : 'descending'}"><button type="button" class="th-sort" data-sort="remaining">Remaining ${arrow}</button></th><th>Reason</th><th>Incident</th><th>Mode</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>${active.map(b => `<tr><td class="mono">${esc(b.ip)}</td><td>${fwBadge(b.status, b.detail, null, b.permanent)}</td><td>${tmShort(b.blocked_at || b.created_at)}</td><td>${fmtDuration(b.duration_seconds, b.permanent)}</td><td>${b.permanent ? '—' : tmShort(b.expires_at)}</td><td class="mono">${b.permanent ? '<span class="perm-tag">PERMANENT</span>' : `<span data-until="${Number(b.expires_at)}">${fmtLeft(Number(b.expires_at) - now)}</span>`}</td><td style="white-space:normal;max-width:300px">${esc(b.reason)}</td><td class="mono">${b.incident_id ? `<a href="#" data-inc="${esc(b.incident_id)}">${esc(b.incident_id)}</a>` : '—'}</td><td>${esc(b.mode)}</td><td><button class="btn btn-sm" data-unblock="${esc(b.ip)}">Unblock</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No active blocks</div>';
+  document.getElementById('fw-history').innerHTML = done.length ? `<div class="table-wrap"><table><thead><tr><th>IP</th><th>Result</th><th>Blocked at</th><th>Duration</th><th>Detail</th><th>Incident</th><th>Updated</th></tr></thead><tbody>${done.map(b => `<tr><td class="mono">${esc(b.ip)}</td><td>${fwBadge(b.status, b.detail)}</td><td>${tmShort(b.blocked_at || b.created_at)}</td><td>${fmtDuration(b.duration_seconds, b.permanent)}</td><td style="white-space:normal;max-width:340px">${esc(b.detail || '—')}</td><td class="mono">${esc(b.incident_id || '—')}</td><td>${tm(b.updated_at || b.created_at)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No finished blocks yet</div>';
 }
 async function manualBlock(e) {
   e.preventDefault();
-  const ip = document.getElementById('fw-ip').value.trim(), minutes = Number(document.getElementById('fw-min').value), reason = document.getElementById('fw-reason').value.trim();
+  const ip = document.getElementById('fw-ip').value.trim(), choice = document.getElementById('fw-min').value, reason = document.getElementById('fw-reason').value.trim();
+  const permanent = choice === 'permanent', minutes = permanent ? 60 : Number(choice);
   const btn = e.submitter || document.getElementById('fw-submit'); if (btn) btn.disabled = true;
   try {
-    const r = await api('/api/firewall/block', {method: 'POST', body: {ip, minutes, reason: reason || 'manual block'}});
-    toast(r.result.status === 'DRY_RUN' ? 'Would block (dry run)' : 'Block requested', `${ip}: ${r.result.status}`, 'success');
+    const r = await api('/api/firewall/block', {method: 'POST', body: {ip, minutes, permanent, reason: reason || 'manual block'}});
+    toast(r.result.status === 'DRY_RUN' ? 'Would block (dry run)' : 'Block requested', `${ip}: ${r.result.status}${r.result.permanent ? ' · PERMANENT' : ''}`, 'success');
     document.getElementById('fw-ip').value = ''; document.getElementById('fw-reason').value = '';
     refreshAll();
   } catch (err) { toast('Block refused', err.message, 'error'); }
   finally { if (btn) btn.disabled = false; }
 }
 async function firewallClick(e) {
+  const sort = e.target.closest('button[data-sort]');
+  if (sort) { FW.sortDir = -FW.sortDir; renderFirewallView(); return; }
   const inc = e.target.closest('a[data-inc]');
   if (inc) { e.preventDefault(); INC.status = 'all'; INC.since = null; INC.q = inc.dataset.inc; syncIncidentControls(); navigate('incidents'); setTimeout(() => openDrawer(inc.dataset.inc), 0); return; }
   const b = e.target.closest('button[data-unblock]'); if (!b) return;
@@ -350,9 +397,12 @@ async function firewallClick(e) {
 
 /* ---------- countdowns: one 1 s ticker, text only, nothing when hidden ---------- */
 setInterval(() => {
-  if (document.hidden || !APP.user || !(APP.view === 'incidents' || APP.view === 'firewall' || INC.drawerId)) return;
+  if (document.hidden || !APP.user || !(APP.view === 'incidents' || APP.view === 'firewall' || APP.view === 'dashboard' || INC.drawerId)) return;
   const now = Date.now() / 1000;
-  document.querySelectorAll('[data-until]').forEach(el => { const t = fmtLeft(Number(el.dataset.until) - now); if (el.textContent !== t) el.textContent = t; });
+  document.querySelectorAll('[data-until]').forEach(el => {
+    const left = Number(el.dataset.until) - now, t = left <= 0 ? 'EXPIRED' : fmtLeft(left);
+    if (el.textContent !== t) { el.textContent = t; if (left <= 0) el.classList.add('cd-expired'); }
+  });
 }, 1000);
 
 document.addEventListener('DOMContentLoaded', () => {
