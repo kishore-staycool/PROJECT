@@ -92,7 +92,9 @@ def test_readers_identical(populated, scope, limit):
 
 @pytest.mark.parametrize("scope", SCOPES)
 def test_snapshot_identical(populated, scope):
-    assert ds.get_dashboard_snapshot(protected_ips=scope) == _old_snapshot(scope)
+    snap = ds.get_dashboard_snapshot(protected_ips=scope)
+    # P19 (task 4) added lifetime counters; every task 1 key is unchanged.
+    assert {k: v for k, v in snap.items() if k not in ("lifetime_packets", "lifetime_attacks", "window_size")}         == _old_snapshot(scope)
 
 
 def test_returned_rows_are_copies(populated):

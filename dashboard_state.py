@@ -23,6 +23,25 @@ _MAX_RECON = 500
 
 _live_traffic: deque[dict[str, Any]] = deque(maxlen=_MAX_TRAFFIC)
 _detections: deque[dict[str, Any]] = deque(maxlen=_MAX_DETECTIONS)
+# P19: total_packets / total_attacks count only the records still in the deques
+# above (the last 2000 / 1000). These monotonic counters give real lifetime
+# totals: [packets, attacks] per protected IP, and over everything.
+_LIFETIME_KEYS_MAX = 10_000
+_lifetime: dict[str, list[int]] = {}
+_lifetime_all = [0, 0]
+
+
+def _count_lifetime(record: dict[str, Any], index: int) -> None:
+    """Caller holds _LOCK. index 0 = packet, 1 = attack."""
+    _lifetime_all[index] += 1
+    key = record.get("protected_ip")
+    if key:
+        counts = _lifetime.get(key)
+        if counts is None:
+            if len(_lifetime) >= _LIFETIME_KEYS_MAX:
+                return
+            counts = _lifetime[key] = [0, 0]
+        counts[index] += 1
 _risk_history: deque[dict[str, Any]] = deque(maxlen=_MAX_RISK)
 _firewall_blocks: deque[dict[str, Any]] = deque(maxlen=_MAX_BLOCKS)
 _incidents: deque[dict[str, Any]] = deque(maxlen=_MAX_INCIDENTS)
@@ -135,6 +154,7 @@ def record_live_traffic(data: dict[str, Any]) -> dict[str, Any]:
     }
     with _LOCK:
         _live_traffic.append(record)
+        _count_lifetime(record, 0)
     return record
 
 
@@ -158,6 +178,8 @@ def record_detection(data: dict[str, Any]) -> dict[str, Any]:
     }
     with _LOCK:
         _detections.append(record)
+        if record["is_attack"]:
+            _count_lifetime(record, 1)
     return record
 
 
@@ -343,6 +365,11 @@ def get_dashboard_snapshot(protected_ips: set[str] | None = None) -> dict[str, A
         recon_matched = _newest_first([x for x in _reconnaissance.values() if _matches_protected(x, protected_ips)])
         recon_total = len(recon_matched)
         recon_events = [dict(x) for x in recon_matched[:50]]
+        if protected_ips is None:
+            lifetime_packets, lifetime_attacks = _lifetime_all
+        else:
+            lifetime_packets = sum(_lifetime.get(ip, (0, 0))[0] for ip in protected_ips)
+            lifetime_attacks = sum(_lifetime.get(ip, (0, 0))[1] for ip in protected_ips)
 
     normal_pct = round((normal_count / total) * 100, 2) if total else 0.0
 
@@ -357,6 +384,11 @@ def get_dashboard_snapshot(protected_ips: set[str] | None = None) -> dict[str, A
         "total_reconnaissance": recon_total,
         "reconnaissance_packets": recon_packets,
         "reconnaissance_events": recon_events,
+        # P19: total_packets / total_attacks above are the recent window
+        # (window_size); these are the real totals since start-up.
+        "lifetime_packets": lifetime_packets,
+        "lifetime_attacks": lifetime_attacks,
+        "window_size": {"packets": _MAX_TRAFFIC, "detections": _MAX_DETECTIONS},
     }
 
 
@@ -364,6 +396,8 @@ def clear_dashboard_state() -> None:
     with _LOCK:
         _live_traffic.clear()
         _detections.clear()
+        _lifetime.clear()
+        _lifetime_all[0] = _lifetime_all[1] = 0
         _risk_history.clear()
         _firewall_blocks.clear()
         _incidents.clear()

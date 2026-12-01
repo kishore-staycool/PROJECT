@@ -233,3 +233,27 @@ def test_p30_match_endpoint_returns_endpoint_id(tmp_path):
         (endpoint_id, uid, "10.88.0.5", "destination")
     assert registry.match_endpoint("10.88.0.5", "203.0.113.1").side == "source"
     assert registry.match_endpoint("203.0.113.1", "203.0.113.2") is None
+
+
+# --- P19: real lifetime totals next to the recent-window counts -------------------
+def test_p19_lifetime_totals_keep_counting_past_the_window():
+    import dashboard_state as ds
+
+    ds.clear_dashboard_state()
+    try:
+        ds.record_live_traffic({"source_ip": "203.0.113.9", "destination_ip": "10.2.2.2", "protected_ip": "10.2.2.2"})
+        for i in range(2500):  # more than the 2000-record live-traffic window
+            ds.record_live_traffic({"source_ip": "203.0.113.1", "destination_ip": "10.1.1.1",
+                                    "protected_ip": "10.1.1.1"})
+        for i in range(1200):
+            ds.record_detection({"source_ip": "203.0.113.1", "protected_ip": "10.1.1.1", "is_attack": True})
+        snap = ds.get_dashboard_snapshot({"10.1.1.1"})
+        assert snap["total_packets"] == 2000 and snap["lifetime_packets"] == 2500
+        assert snap["total_attacks"] == 1000 and snap["lifetime_attacks"] == 1200
+        assert snap["window_size"] == {"packets": 2000, "detections": 1000}
+        everything = ds.get_dashboard_snapshot()
+        assert everything["lifetime_packets"] == 2501
+        assert ds.get_dashboard_snapshot({"10.2.2.2"})["lifetime_packets"] == 1
+    finally:
+        ds.clear_dashboard_state()
+        assert ds.get_dashboard_snapshot()["lifetime_packets"] == 0
