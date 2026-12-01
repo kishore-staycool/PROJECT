@@ -112,7 +112,8 @@ def test_dos_repeat_second_flood_is_ladder_step_2(run_scenario):
 def test_dos_severe_is_permanent_at_first_offence(run_scenario):
     result = run_scenario("dos-severe")
     (block,) = [b for b in _dos_blocks(result) if b["active"]]
-    assert block["permanent"] is True and block["reason"].startswith("Severe DoS: risk 9")
+    assert block["permanent"] is True and block["reason"].startswith("Severe DoS: risk ")
+    assert block["reason"].split(">= ")[1].startswith("75")  # the scenario's lowered threshold
     assert block["blocked_at"] and block["expires_at"] is None
 
 

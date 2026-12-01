@@ -35,14 +35,13 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory):
+def _start_server(tmp_path_factory, name, *extra):
     port = _free_port()
-    workdir = tmp_path_factory.mktemp("chipi_e2e")
+    workdir = tmp_path_factory.mktemp(name)
     log = open(workdir / "server.log", "w", encoding="utf-8")
     proc = subprocess.Popen(
         [sys.executable, str(REPO / "tools" / "mock_server.py"), "--port", str(port),
-         "--pps", "40", "--workdir", str(workdir)],
+         "--pps", "40", "--workdir", str(workdir), *extra],
         cwd=str(REPO), stdout=log, stderr=subprocess.STDOUT,
     )
     base = f"http://127.0.0.1:{port}"
@@ -58,13 +57,31 @@ def server(tmp_path_factory):
     else:
         proc.kill()
         raise RuntimeError("mock server did not start")
-    yield base
+    return base, proc, log
+
+
+def _stop_server(proc, log):
     proc.terminate()
     try:
         proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
         proc.kill()
     log.close()
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    base, proc, log = _start_server(tmp_path_factory, "chipi_e2e")
+    yield base
+    _stop_server(proc, log)
+
+
+@pytest.fixture(scope="module")
+def enforce_server(tmp_path_factory):
+    """Task 4: the enforce code path against the mock server's in-memory fake netsh."""
+    base, proc, log = _start_server(tmp_path_factory, "chipi_e2e_enforce", "--firewall-mode", "enforce-fake")
+    yield base
+    _stop_server(proc, log)
 
 
 def _outbox(base):
@@ -162,6 +179,7 @@ def _ensure_user_and_endpoint(page, server):
     if resp.status == 201 and token != before:  # a new account (existing ones get the same 201, no mail)
         assert page.request.post(server + "/api/auth/verify-email", data={"token": token}).status == 200
     _login(page, server)
+    page.wait_for_selector("#app.visible", timeout=30000)  # signed in before any API call
     fake = page.request.get(server + "/__test__/fake-endpoint").json()
     page.request.post(server + "/api/endpoints", data={
         "device_name": "e2e", "local_ip": fake["ip"],
@@ -205,7 +223,7 @@ def test_incident_lifecycle_and_firewall_page(server):
         drawer = page.locator("#inc-drawer")
         expect(drawer).to_have_class("drawer show")
         expect(drawer).to_contain_text("Policy decision")
-        expect(drawer).to_contain_text("DoS (ATTACK) confirmed")
+        expect(drawer).to_contain_text("DoS (ATTACK): 1st offence, step 1/5 -- block 1 h")
         expect(drawer).to_contain_text("Firewall result")
         incident_id = page.locator("#drawer-title").text_content().split("·")[-1].strip()
         page.click("#drawer-actions button[data-act=resolve]")
@@ -245,7 +263,7 @@ def test_incident_lifecycle_and_firewall_page(server):
 
 
 def test_risk_chart_markers_and_permanent_block(server):
-    """Task 3: risk time-series renders, range switch, block marker, PERMANENT block times."""
+    """Task 3/4: risk time-series, range switch, block marker; a severe DoS flood is PERMANENT at once."""
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as p:
@@ -256,7 +274,8 @@ def test_risk_chart_markers_and_permanent_block(server):
         _ensure_user_and_endpoint(page, server)
         expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)
 
-        # two floods 5 (simulated) minutes apart: the second one is a repeat offence
+        # the heaviest flood: risk >= IDPS_PERMANENT_RISK_SCORE -> PERMANENT on the first offence
+        # (task 4: repeat floods now climb the 1 h / 2 h / 6 h / 1 day ladder instead).
         # Let an earlier test's replay finish, then start from a clean detection state:
         # after a long flood history detect.py's adaptive baselines may not flag a
         # further flood (recorded in CHANGES_3.md); /api/detection/reset is the
@@ -269,14 +288,14 @@ def test_risk_chart_markers_and_permanent_block(server):
             timeout=120000, polling=1000)
         assert page.request.post(server + "/api/detection/reset").status == 200
         for _ in range(60):  # capture starts asynchronously after endpoint registration
-            if page.request.post(server + "/__test__/scenario?name=dos-repeat").status == 200:
+            if page.request.post(server + "/__test__/scenario?name=dos-severe").status == 200:
                 break
             page.wait_for_timeout(1000)
         else:
             raise AssertionError("capture never started")
         page.wait_for_function(
             "async () => { const r = await fetch('/__test__/outbox'); const j = await r.json();"
-            " return (j.replayed || []).some(x => x.name === 'dos-repeat'); }", timeout=240000, polling=2000)
+            " return (j.replayed || []).some(x => x.name === 'dos-severe'); }", timeout=240000, polling=2000)
 
         # Risk view: chart drawn, block marker present, accessible summary filled
         page.click("button.nav-btn[data-view=risk-score]")
@@ -307,7 +326,7 @@ def test_risk_chart_markers_and_permanent_block(server):
         expect(row).to_contain_text("PERMANENT", timeout=30000)
         expect(page.locator("#fw-active thead")).to_contain_text("Blocked at")
         expect(page.locator("#fw-active thead")).to_contain_text("Expires at")
-        expect(row).to_contain_text("Repeat offender")
+        expect(row).to_contain_text("Severe DoS")
         page.click("#fw-active button[data-sort]")  # sortable by remaining time
         expect(page.locator("#fw-active th[aria-sort]")).to_have_attribute("aria-sort", "descending")
 
@@ -320,5 +339,151 @@ def test_risk_chart_markers_and_permanent_block(server):
         expect(page.locator("#drawer-body")).to_contain_text("③ Blocked")
         expect(page.locator("#drawer-body")).to_contain_text("Never (permanent")
 
+        assert console_errors == [], console_errors
+        browser.close()
+
+
+
+# --- task 4 --------------------------------------------------------------------------
+ATTACKER = "192.168.56.101"
+
+
+def _replayed(page, server, name):
+    return sum(1 for x in page.request.get(server + "/__test__/outbox").json().get("replayed", []) if x["name"] == name)
+
+
+def _inject_and_wait(page, server, name, timeout=240):
+    before = _replayed(page, server, name)
+    for _ in range(60):  # capture starts asynchronously after endpoint registration
+        if page.request.post(server + f"/__test__/scenario?name={name}").status == 200:
+            break
+        page.wait_for_timeout(1000)
+    else:
+        raise AssertionError("capture never started")
+    deadline = time.time() + timeout
+    while _replayed(page, server, name) <= before:
+        assert time.time() < deadline, f"{name} never finished"
+        page.wait_for_timeout(1000)
+    page.wait_for_timeout(1500)  # the last packets reach incidents / firewall
+
+
+def _wait_idle(page, server):
+    """Let an earlier replay finish and start from a clean detection state."""
+    page.wait_for_function(
+        "async () => { const j = await (await fetch('/__test__/outbox')).json();"
+        " const n = (j.replayed || []).length; await new Promise(r => setTimeout(r, 2500));"
+        " const k = await (await fetch('/__test__/outbox')).json(); return (k.replayed || []).length === n; }",
+        timeout=120000, polling=1000)
+    assert page.request.post(server + "/api/detection/reset").status == 200
+
+
+def test_bruteforce_high_risk_gets_an_immediate_1h_block(server):
+    """Task 4: a brute force (HIGH_RISK, uncorroborated metadata) is step 1 of the ladder: 1 h block."""
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        _ensure_user_and_endpoint(page, server)
+        expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)
+        _wait_idle(page, server)
+        # earlier tests' DoS block (PERMANENT from dos-severe): the operator removes it first
+        unblock = page.request.post(server + "/api/firewall/unblock", data={"ip": ATTACKER})
+        assert unblock.status == 200, unblock.text()
+        page.wait_for_function(
+            "async () => !(await (await fetch('/api/firewall/blocks')).json()).blocks"
+            ".some(b => b.ip === '192.168.56.101' && b.active)", timeout=15000)
+        _inject_and_wait(page, server, "bruteforce")
+        incidents = page.request.get(server + "/api/incidents?status=all&limit=200").json()["incidents"]
+        bf = [i for i in incidents if i["attack_type"] == "BruteForce" and i["source_ip"] == ATTACKER]
+        assert bf, [(i["attack_type"], i["classification"]) for i in incidents]
+        first = min(bf, key=lambda i: i["first_seen"])
+        # HIGH_RISK (metadata only) or ATTACK (the AI layer corroborates it): both are ladder step 1
+        assert first["classification"] in ("HIGH_RISK", "ATTACK")
+        assert first["policy_action"] == "BLOCK", first["policy_reason"]
+        assert "1st offence, step 1/5 -- block 1 h" in first["policy_reason"]
+        assert first["blocked_at"] and first["firewall_status"] == "DRY_RUN"
+        # One Windows rule per IP: the source's block is the longest any family asked for
+        # (the synthetic brute force also trips the DoS detector), so it is at least 1 h.
+        blocks = page.request.get(server + "/api/firewall/blocks").json()["blocks"]
+        (block,) = [b for b in blocks if b["ip"] == ATTACKER and b["active"]]
+        assert block["permanent"] or block["duration_seconds"] >= 3600
+        browser.close()
+
+
+def test_blocked_source_makes_no_new_incident_or_mail_and_sound_plays_once(enforce_server):
+    """Task 4: enforce mode (fake netsh). A second flood from the BLOCKED attacker creates no
+    incident or e-mail (counted as suppressed); the chime fires once per new incident / block."""
+    from playwright.sync_api import expect, sync_playwright
+
+    server = enforce_server
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        console_errors = []
+        page.on("pageerror", lambda exc: console_errors.append(str(exc)))
+        _ensure_user_and_endpoint(page, server)
+        expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)  # signed in
+        resp = page.request.put(server + "/api/preferences/notifications", data={"sound_enabled": True})
+        assert resp.status == 200 and resp.json()["preferences"]["sound_enabled"] is True
+        page.reload()
+        expect(page.locator("#conn-status")).to_have_text("Live", timeout=30000)
+        expect(page.locator("#sound-toggle")).to_have_attribute("aria-pressed", "true")  # saved per user
+
+        _inject_and_wait(page, server, "dos")
+        blocks = page.request.get(server + "/api/firewall/blocks").json()["blocks"]
+        (block,) = [b for b in blocks if b["ip"] == ATTACKER and b["active"]]
+        assert block["status"] == "BLOCKED" and block["mode"] == "enforce"
+
+        def dos_incidents():
+            items = page.request.get(server + "/api/incidents?status=all&limit=200").json()["incidents"]
+            return [i for i in items if i["source_ip"] == ATTACKER]
+
+        def attacker_mails():
+            return [m for m in page.request.get(server + "/__test__/outbox").json()["outbox"]
+                    if "DoS" in (m.get("subject") or "")]
+
+        incidents_before = dos_incidents()
+        assert len(incidents_before) == 1
+        packets_before = incidents_before[0]["packet_count"]
+        page.wait_for_timeout(3000)  # the block e-mail is sent off-thread
+        mails_before = attacker_mails()
+        assert len(mails_before) >= 1
+        suppressed_before = page.request.get(server + "/api/firewall/status").json()["suppressed_already_blocked"]
+
+        # second flood while the block is active: packets still arrive (Windows drops them)
+        _inject_and_wait(page, server, "dos")
+        incidents_after = dos_incidents()
+        assert [i["incident_id"] for i in incidents_after] == [i["incident_id"] for i in incidents_before]
+        assert incidents_after[0]["packet_count"] > packets_before  # the existing one is updated quietly
+        page.wait_for_timeout(3000)
+        assert len(attacker_mails()) == len(mails_before)  # no new e-mail
+        status = page.request.get(server + "/api/firewall/status").json()
+        assert status["suppressed_already_blocked"] > suppressed_before
+
+        # the Firewall page shows the counter
+        page.click("button.nav-btn[data-view=firewall]")
+        expect(page.locator("#fw-suppressed")).not_to_have_text("0", timeout=15000)
+
+        # sound: one chime per new incident / block id, never again on later polls
+        page.wait_for_function("() => (window.CHIPI_SOUND_LOG || []).length > 0", timeout=30000)
+        page.wait_for_timeout(12000)  # several 5 s polls
+        log = page.evaluate("() => window.CHIPI_SOUND_LOG")
+        page.wait_for_timeout(11000)
+        assert page.evaluate("() => window.CHIPI_SOUND_LOG.length") == len(log)  # no repeat on poll ticks
+        keys = [k for entry in log for k in entry["keys"]]
+        assert len(keys) == len(set(keys))  # each event exactly once
+        assert f"inc:{incidents_before[0]['incident_id']}" in keys
+        assert f"blk:{block['block_id']}" in keys
+        assert all(entry["played"] for entry in log)
+
+        # settings: volume slider + test button, saved server side
+        page.click("button.nav-btn[data-view=settings]")
+        page.locator("#sound-volume").fill("40")
+        page.locator("#sound-volume").dispatch_event("change")
+        page.wait_for_function("async () => (await (await fetch('/api/preferences/notifications')).json())"
+                               ".preferences.sound_volume === 40", timeout=10000)
+        page.click("#sound-test")
+        expect(page.locator("#sound-state")).to_contain_text("Played")
         assert console_errors == [], console_errors
         browser.close()

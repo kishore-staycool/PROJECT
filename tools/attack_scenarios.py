@@ -188,8 +188,10 @@ def dos_repeat(gap: float = 300.0) -> Scenario:
 
 def dos_severe() -> Scenario:
     """The heaviest single-source flood. Synthetic SYN floods top out at a detect.py
-    fusion risk of ~90 (risk_engine ~87), so the mock runner and the test lower
-    IDPS_PERMANENT_RISK_SCORE to 90 for this scenario (SCENARIO_SETTINGS)."""
+    fusion risk of ~90 (risk_engine ~87) without the AI layer, and ~77 with the AI layer
+    warm (the browser E2E server), never the product default of 95. To exercise the
+    severe override deterministically, the mock runner and the tests lower
+    IDPS_PERMANENT_RISK_SCORE to 75 for this scenario only (SCENARIO_SETTINGS)."""
     return dos(seconds=15.0, pps=1500.0)
 
 
@@ -204,7 +206,7 @@ def mode_switch() -> Scenario:
 SCENARIOS.update({"dos-repeat": dos_repeat, "dos-severe": dos_severe, "mode-switch": mode_switch})
 
 # Policy overrides a scenario needs while it replays (restored afterwards).
-SCENARIO_SETTINGS: dict[str, dict] = {"dos-severe": {"permanent_risk_score": 90.0}}
+SCENARIO_SETTINGS: dict[str, dict] = {"dos-severe": {"permanent_risk_score": 75.0}}
 
 EXPECTED.update({
     "dos-repeat": {"attack_type": "DoS", "first_seconds": 3600, "second_seconds": 7200,
