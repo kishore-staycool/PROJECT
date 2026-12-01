@@ -321,3 +321,35 @@ def test_p35_discovery_failure_is_harmless(monkeypatch):
 
     monkeypatch.setattr(conf, "ifaces", Broken(), raising=False)
     assert "127.0.0.1" in ni.get_local_ips()
+
+
+# --- P33: launcher start-up failures are reported, exit code 1 --------------------
+def test_p33_launcher_reports_import_failure(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parent.parent
+    shutil.copy(repo / "launcher.py", tmp_path / "launcher.py")  # BASE = tmp_path: logs/ go there
+    (tmp_path / "app.py").write_text("raise RuntimeError('broken install')\n", encoding="utf-8")
+    out = subprocess.run([sys.executable, str(tmp_path / "launcher.py")], cwd=tmp_path, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 1, out.stderr[-500:]
+    assert "CHIPI could not start" in out.stdout and "broken install" in out.stdout
+    log = tmp_path / "logs" / "launcher_error.log"
+    assert log.exists() and "broken install" in log.read_text(encoding="utf-8")
+
+
+# --- P34: the sniffer demo loop sleeps (pure perf, frozen file) --------------------
+def test_p34_sniffer_demo_loop_sleeps():
+    import ast
+    import inspect
+
+    import sniffer
+
+    tree = ast.parse(inspect.getsource(sniffer))
+    loops = [n for n in ast.walk(tree) if isinstance(n, ast.While)
+             and "running" in ast.unparse(n.test)]
+    assert loops and all("time.sleep" in ast.unparse(loop) for loop in loops)
+    assert not any(isinstance(b, ast.Pass) for loop in loops for b in loop.body)

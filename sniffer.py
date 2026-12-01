@@ -11,6 +11,7 @@ raw packets via a callback.
 """
 
 import logging
+import time
 
 from scapy.all import AsyncSniffer
 from scapy.error import Scapy_Exception
@@ -176,7 +177,7 @@ if __name__ == "__main__":
         try:
             print("Sniffing... press Ctrl+C to stop.")
             while test_sniffer.running:
-                pass
+                time.sleep(0.2)  # P34: the demo loop busy-spun a CPU core
         except KeyboardInterrupt:
             print("\nKeyboardInterrupt received, stopping sniffer.")
         finally:

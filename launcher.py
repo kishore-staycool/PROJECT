@@ -34,14 +34,32 @@ def wait_for_server(timeout=90):
     return False
 
 
+def _fail(message):
+    """P33: report a start-up failure where a windowed exe user can find it, exit non-zero."""
+    try:
+        with open(os.path.join(BASE, "logs", "launcher_error.log"), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    except OSError:
+        pass
+    print(message)
+    try:
+        input("Press Enter to exit...")
+    except (EOFError, RuntimeError):
+        pass
+    os._exit(1)
+
+
 def main():
-    import app as chipi                      # after chdir so relative paths resolve beside the exe
+    try:
+        import app as chipi                  # after chdir so relative paths resolve beside the exe
+    except Exception:                        # noqa: BLE001 - P33: never hide why CHIPI cannot start
+        import traceback
+        _fail("CHIPI could not start:\n" + traceback.format_exc())
+        return
     threading.Thread(target=chipi.main, name="chipi-server", daemon=True).start()
 
     if not wait_for_server():
-        print("CHIPI server did not start; see logs\\app_runtime.log")
-        input("Press Enter to exit...")
-        os._exit(1)
+        _fail("CHIPI server did not start; see logs\\app_runtime.log")
 
     try:
         import webview
