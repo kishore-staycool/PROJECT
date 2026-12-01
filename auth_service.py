@@ -554,10 +554,29 @@ class AuthStore:
                 "JOIN users u ON u.id=e.user_id "
                 "JOIN protected_ips p ON p.endpoint_id=e.id "
                 "WHERE e.local_ip=? AND p.is_active=1 AND e.status='ACTIVE' "
-                "AND u.status='ACTIVE' AND u.email_verified=1",
+                "AND u.status='ACTIVE' AND u.email_verified=1 ORDER BY e.id",
                 (str(ip),),
             ).fetchone()
             return int(row["user_id"]) if row else None
+
+    def find_endpoint_match(self, ip: str) -> dict[str, Any] | None:
+        """The active protected endpoint for ``ip``: {endpoint_id, user_id, protected_ip}.
+
+        Same gating as find_endpoint_owner_id (P30: callers looked this method up
+        but it did not exist, so endpoint_id was always None).
+        """
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT e.id AS endpoint_id, e.user_id FROM endpoints e "
+                "JOIN users u ON u.id=e.user_id "
+                "JOIN protected_ips p ON p.endpoint_id=e.id "
+                "WHERE e.local_ip=? AND p.is_active=1 AND e.status='ACTIVE' "
+                "AND u.status='ACTIVE' AND u.email_verified=1 ORDER BY e.id",
+                (str(ip),),
+            ).fetchone()
+            if row is None:
+                return None
+            return {"endpoint_id": int(row["endpoint_id"]), "user_id": int(row["user_id"]), "protected_ip": str(ip)}
 
     def is_protected_ip(self, ip: str) -> bool:
         """Whether ip belongs to an active endpoint, with an active protected_ips

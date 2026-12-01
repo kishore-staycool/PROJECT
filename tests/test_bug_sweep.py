@@ -212,3 +212,24 @@ def test_s18_one_traceback_per_interval(app_module, caplog):
     assert len(errors) == 2 and "49 more ValueError failure(s)" in errors[1].getMessage()
     rt.record_processing_failure(KeyError("other type"))  # each type gets its own first traceback
     assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 3
+
+
+# --- P30: endpoint matches carry the real endpoint_id -----------------------------
+def test_p30_match_endpoint_returns_endpoint_id(tmp_path):
+    from auth_service import AuthStore
+    from protected_endpoint_registry import ProtectedEndpointRegistry
+
+    store = AuthStore(str(tmp_path / "p30.db"))
+    store.initialize()
+    uid, token = store.register_user("p30@example.com", "Str0ng-Passw0rd!")
+    store.verify_email(token)
+    endpoint_id = store.register_endpoint(uid, "pc", "10.88.0.5", "Ethernet", "ethernet")
+    assert store.find_endpoint_match("10.88.0.5") == {"endpoint_id": endpoint_id, "user_id": uid,
+                                                      "protected_ip": "10.88.0.5"}
+    assert store.find_endpoint_match("10.88.0.6") is None
+    registry = ProtectedEndpointRegistry(store)
+    inbound = registry.match_endpoint("203.0.113.1", "10.88.0.5")
+    assert (inbound.endpoint_id, inbound.owner_user_id, inbound.protected_ip, inbound.side) == \
+        (endpoint_id, uid, "10.88.0.5", "destination")
+    assert registry.match_endpoint("10.88.0.5", "203.0.113.1").side == "source"
+    assert registry.match_endpoint("203.0.113.1", "203.0.113.2") is None

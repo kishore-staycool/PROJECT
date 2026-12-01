@@ -86,12 +86,20 @@ class ProtectedEndpointRegistry:
         if protected_ip is None:
             return None
 
+        side = "source" if source_ip == protected_ip else "destination"
         try:
             finder = getattr(self.auth_store, "find_endpoint_match", None)
             if callable(finder):
                 found = finder(str(protected_ip))
                 if found:
-                    return found
+                    from types import SimpleNamespace
+                    return SimpleNamespace(
+                        endpoint_id=found.get("endpoint_id"),
+                        protected_ip=str(protected_ip),
+                        owner_user_id=found.get("user_id"),
+                        side=side,
+                    )
+                return None
             owner_finder = getattr(self.auth_store, "find_endpoint_owner_id", None)
             if callable(owner_finder):
                 owner_user_id = owner_finder(str(protected_ip))
@@ -101,7 +109,7 @@ class ProtectedEndpointRegistry:
                         endpoint_id=None,
                         protected_ip=str(protected_ip),
                         owner_user_id=owner_user_id,
-                        side="source" if source_ip == protected_ip else "destination",
+                        side=side,
                     )
         except Exception as exc:
             logger.warning("Endpoint match failed: %s", exc)
