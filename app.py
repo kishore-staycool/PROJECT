@@ -401,12 +401,41 @@ def require_admin(view):
     return require_auth(admin_only)
 
 
+def _first_run_bootstrap_allowed() -> bool:
+    """Task 4 / Problem 7: a fresh install has no .env, hence no mail server, and the
+    mail server is set on the Settings page by the administrator: the very first
+    account may therefore be created without e-mail verification -- only while no
+    account exists at all, and only from this machine (CHIPI listens on 127.0.0.1)."""
+    try:
+        loopback = ipaddress.ip_address(request.remote_addr or "").is_loopback
+    except ValueError:
+        loopback = False
+    return loopback and auth_store.user_count() == 0
+
+
+def _register_first_account(payload):
+    try:
+        email = validate_email(payload.get("email"))
+        user_id, token = auth_store.register_user(payload.get("email"), payload.get("password"))
+    except (TypeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+    if auth_store.first_user_id() is not None or not auth_store.verify_email(token):
+        auth_store.delete_unverified_user(user_id)  # someone else was first: normal rules apply
+        return jsonify(error="Email verification is not available right now. Please try again later."), 503
+    app.logger.warning("First account %s created without e-mail verification (no mail server configured yet); "
+                       "it is the CHIPI administrator", email)
+    return jsonify(email=email, verified=True,
+                   message="Administrator account created. Sign in, then set up the mail server in Settings."), 201
+
+
 @app.post("/api/auth/register")
 def api_register():
     payload = json_body(request.get_json(silent=True))
     client_key = ("mail", request.remote_addr)
     if verification_mail_limiter.blocked(client_key):
         return _too_many("Too many verification e-mails requested. Please wait a few minutes and try again.")
+    if not verification_email_configured() and _first_run_bootstrap_allowed():
+        return _register_first_account(payload)
     if not verification_email_configured():
         app.logger.error("Registration attempted but SMTP is not configured.")
         return jsonify(

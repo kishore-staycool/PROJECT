@@ -497,6 +497,10 @@ class AuthStore:
                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                            (str(key), str(value), time.time()))
 
+    def user_count(self) -> int:
+        with self._connect() as db:
+            return int(db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"])
+
     def first_user_id(self) -> int | None:
         """The earliest verified, active account (the default CHIPI administrator, S8)."""
         with self._connect() as db:

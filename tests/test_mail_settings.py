@@ -136,3 +136,53 @@ def test_test_mail_failure_is_generic(env):
     monkeypatch.setattr(email_verification.smtplib, "SMTP", Failing)
     resp = client.post("/api/settings/mail/test")
     assert resp.status_code == 502 and PASSWORD not in resp.get_data(as_text=True)
+
+
+
+# --- fresh install: the first account can be created before any mail server exists -----
+@pytest.fixture()
+def fresh_install(monkeypatch, tmp_path):
+    import app
+    from auth_service import AuthStore
+
+    store = AuthStore(str(tmp_path / "fresh.db"))
+    store.initialize()
+    monkeypatch.setattr(app, "auth_store", store)
+    monkeypatch.setattr(app, "verification_email_configured", lambda: False)
+    monkeypatch.setattr(app, "send_verification_email", lambda *a: (_ for _ in ()).throw(AssertionError("no mail")))
+    app.verification_mail_limiter.reset(("mail", "127.0.0.1"))
+    app.app.config["TESTING"] = True
+    yield app, store, app.app.test_client()
+    app.verification_mail_limiter.reset(("mail", "127.0.0.1"))
+
+
+def test_first_account_without_mail_server_is_verified_admin(fresh_install, monkeypatch):
+    app, store, client = fresh_install
+    monkeypatch.delenv("IDPS_ADMIN_EMAILS", raising=False)
+    resp = client.post("/api/auth/register", json={"email": "owner@example.com", "password": "Str0ng-Passw0rd!"})
+    assert resp.status_code == 201 and resp.get_json()["verified"] is True
+    assert client.post("/api/auth/login", json={"email": "owner@example.com",
+                                                "password": "Str0ng-Passw0rd!"}).status_code == 200
+    assert client.get("/api/auth/me").get_json()["is_admin"] is True
+    assert client.get("/api/settings/mail").get_json()["editable"] is True
+    # the second account gets the normal rules: no mail server -> 503, nothing created
+    other = app.app.test_client()
+    second = other.post("/api/auth/register", json={"email": "second@example.com", "password": "Str0ng-Passw0rd!"})
+    assert second.status_code == 503 and store.user_count() == 1
+
+
+def test_bootstrap_only_from_this_machine(fresh_install):
+    app, store, client = fresh_install
+    resp = client.post("/api/auth/register", json={"email": "remote@example.com", "password": "Str0ng-Passw0rd!"},
+                       environ_base={"REMOTE_ADDR": "192.168.1.50"})
+    assert resp.status_code == 503 and store.user_count() == 0
+
+
+def test_bootstrap_not_used_when_mail_is_configured(fresh_install, monkeypatch):
+    app, store, client = fresh_install
+    monkeypatch.setattr(app, "verification_email_configured", lambda: True)
+    sent = []
+    monkeypatch.setattr(app, "send_verification_email", lambda e, t: sent.append(e) or True)
+    resp = client.post("/api/auth/register", json={"email": "owner@example.com", "password": "Str0ng-Passw0rd!"})
+    assert resp.status_code == 201 and "verified" not in resp.get_json() and sent == ["owner@example.com"]
+    assert store.first_user_id() is None  # still needs the code
