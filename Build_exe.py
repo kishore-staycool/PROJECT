@@ -11,8 +11,11 @@ import argparse, importlib.util, os, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 NAME = "CHIPI-IDPS"
+# advanced_ids_model_v3.h5 + scaler_v3.pkl: the default AI model since task 5 (IDPS_AI_MODEL=v3);
+# detect.py reads label_classes.json from the same folder as the v3 model.
 ARTIFACTS = ["advanced_ids_model.h5", "scaler.pkl", "label_classes.json",
-             "feature_names.json", "clip_thresholds.json"]
+             "feature_names.json", "clip_thresholds.json",
+             "advanced_ids_model_v3.h5", "scaler_v3.pkl"]
 SKIP = {"dist", "build", "venv", ".venv", "env", "__pycache__", "node_modules", "site-packages", "logs"}
 # Copied NEXT TO the exe. Never .env (secrets: the first run writes its own
 # chipi_local.env with a fresh random IDPS_FLASK_SECRET) and never data/

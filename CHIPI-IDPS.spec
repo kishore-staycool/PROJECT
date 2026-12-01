@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/templates', 'templates'), ('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/static', 'static'), ('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/advanced_ids_model.h5', '.'), ('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/scaler.pkl', '.'), ('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/label_classes.json', '.'), ('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/feature_names.json', '.'), ('D:/downloads in c/CHIPI_IDPS_Final/CHIPI_IDPS_Final/clip_thresholds.json', '.')]
+datas = [('D:/ECC_IDPS/templates', 'templates'), ('D:/ECC_IDPS/static', 'static'), ('D:/ECC_IDPS/advanced_ids_model.h5', '.'), ('D:/ECC_IDPS/scaler.pkl', '.'), ('D:/ECC_IDPS/label_classes.json', '.'), ('D:/ECC_IDPS/feature_names.json', '.'), ('D:/ECC_IDPS/clip_thresholds.json', '.'), ('D:/ECC_IDPS/advanced_ids_model_v3.h5', '.'), ('D:/ECC_IDPS/scaler_v3.pkl', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('webview')
@@ -11,10 +11,6 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('clr_loader')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('scapy')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('docx')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('openpyxl')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('tensorflow')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -48,16 +44,16 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=False,  # task 4: UPX-packed exes are a common antivirus false-positive trigger
+    upx=False,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version='version_info.txt',
     uac_admin=True,
     icon=['chipi.ico'],
-    version='version_info.txt',  # task 4: real Windows file metadata
 )
 coll = COLLECT(
     exe,
