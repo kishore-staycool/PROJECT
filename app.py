@@ -204,7 +204,13 @@ def warm_up_models_async() -> threading.Thread:
         if _model_warmup_thread is None:
             def _run():
                 try:
-                    detect.ai_status()
+                    status = detect.ai_status()
+                    logger.info("AI engine: mode=%s available=%s model=%s error=%s",
+                                status.get("ai_mode"), status.get("ai_available"),
+                                status.get("model_path"), status.get("ai_error"))
+                    import ai_selftest  # task 5: opt-in, IDPS_AI_SELFTEST=true
+                    if ai_selftest.enabled():
+                        ai_selftest.run(detect)
                 except Exception:
                     logger.exception("AI model warm-up failed")
                 finally:
