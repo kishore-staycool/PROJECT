@@ -11,10 +11,10 @@ const RC_TYPE_COLORS = ['#38bdf8', '#f97316', '#a78bfa', '#22c55e', '#eab308', '
 const RC_MARK = {block: '#ef4444', unblock: '#94a3b8', expire: '#94a3b8'};
 
 function rcHex(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
-function rcTime(t, withSeconds) {
-  const d = new Date(t * 1000);
-  return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', ...(withSeconds ? {second: '2-digit'} : {})});
-}
+/* Intl formatters are expensive to construct: build them once (labels / ticks call this a lot) */
+const RC_FMT = new Intl.DateTimeFormat([], {hour: '2-digit', minute: '2-digit'});
+const RC_FMT_S = new Intl.DateTimeFormat([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+function rcTime(t, withSeconds) { return (withSeconds ? RC_FMT_S : RC_FMT).format(new Date(t * 1000)); }
 function rcDuration(m) {
   if (m.permanent) return 'Permanent';
   const s = Number(m.duration_seconds);
@@ -54,9 +54,9 @@ function rcCreate() {
     type: 'line',
     data: {datasets: [
       {label: 'Max risk', data: [], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,.08)', borderWidth: 2,
-        pointRadius: 0, pointHitRadius: 8, spanGaps: false, tension: .2, fill: false},
+        pointRadius: 0, pointHitRadius: 8, spanGaps: false, tension: 0, fill: false},
       {label: 'Average risk', data: [], borderColor: '#c4b5fd', borderWidth: 1.2, borderDash: [4, 3], pointRadius: 0,
-        pointHitRadius: 0, spanGaps: false, tension: .2},
+        pointHitRadius: 0, spanGaps: false, tension: 0},
       {label: 'Firewall events', type: 'scatter', data: [], pointStyle: 'triangle', pointRadius: 7, pointHoverRadius: 9,
         pointBackgroundColor: ctx => RC_MARK[ctx.raw && ctx.raw.m && ctx.raw.m.kind] || '#ef4444',
         pointBorderColor: '#0d1727', pointBorderWidth: 1},
@@ -171,9 +171,20 @@ function renderRiskSecond() {
   const c = RC.chart2; if (!c) return;
   if (RC.mode2 === 'types') {
     document.getElementById('rc2-sub').textContent = 'Detections per bucket, stacked by attack type';
-    c.data.labels = Array.from({length: ts.n}, (_, i) => rcTime(ts.t0 + i * ts.step));
-    c.data.datasets = Object.entries(ts.by_type).map(([name, data], i) => ({label: name, data, backgroundColor: RC_TYPE_COLORS[i % RC_TYPE_COLORS.length], stack: 's'}));
+    const labelsKey = ts.t0 + ':' + ts.step + ':' + ts.n;
+    if (RC.labelsKey !== labelsKey) {
+      RC.labelsKey = labelsKey;
+      c.data.labels = Array.from({length: ts.n}, (_, i) => rcTime(ts.t0 + i * ts.step));
+    }
+    const entries = Object.entries(ts.by_type), names = entries.map(e => e[0]).join('|');
+    if (RC.typeNames === names && c.data.datasets.length === entries.length) {
+      entries.forEach(([, data], i) => { c.data.datasets[i].data = data; });  // in place: no element rebuild
+    } else {
+      RC.typeNames = names;
+      c.data.datasets = entries.map(([name, data], i) => ({label: name, data, backgroundColor: RC_TYPE_COLORS[i % RC_TYPE_COLORS.length], stack: 's'}));
+    }
   } else {
+    RC.typeNames = ''; RC.labelsKey = '';
     document.getElementById('rc2-sub').textContent = 'Incidents by severity: active now vs. last 24 h';
     const s = sum || {active: {}, last_24h: {}};
     c.data.labels = SEVS;
@@ -182,6 +193,12 @@ function renderRiskSecond() {
       {label: 'Last 24 h', data: SEVS.map(k => s.last_24h[k] || 0), backgroundColor: SEVS.map(k => SEV_COLOR[k] + '66'), stack: 'b'}];
   }
   c.update('none');
+}
+
+/* the risk view's own table: newest 100 events only (the other views' tables are not rebuilt here) */
+function renderRiskHistory() {
+  const rows = (APP.risk || []).slice(0, 100).map(x => `<tr><td>${tm(x.timestamp)}</td><td class="mono">${esc(x.source_ip)}</td><td class="mono">${esc(x.destination_ip)}</td><td>${esc(x.attack_type || '—')}</td><td>${risk(x.risk_score)}</td><td>${badge(x.risk_level || 'UNKNOWN')}</td></tr>`);
+  document.getElementById('risk-history-table').innerHTML = table(['TIME', 'SOURCE', 'DESTINATION', 'ATTACK', 'RISK', 'LEVEL'], rows, 'No risk data available');
 }
 
 function setRiskRange(range) {

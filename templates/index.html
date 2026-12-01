@@ -121,7 +121,7 @@ case'live-traffic':if(changed(v,APP.traffic))renderTraffic();break;
 case'network-flows':if(changed(v,APP.traffic))renderFlows();break;
 case'ai-inspection':if(changed(v,APP.traffic,h.ai_available,h.anomaly_available,h.ai_error))renderAI();break;
 case'firewall':if(changed(v,APP.blocks,APP.fw))renderFirewallView();break;
-case'risk-score':renderRiskTimeseries();
+case'risk-score':renderRiskTimeseries();if(changed('riskhist',APP.risk))renderRiskHistory();break;
 case'alerts':case'active-responses':if(changed('other',APP.incidents,APP.risk,APP.blocks))renderOther();break;
 case'incidents':renderIncidentsView();break;
 case'endpoints':case'protected-assets':if(changed('endpoints',APP.endpoints,APP.interfaces))renderEndpoints();break;
