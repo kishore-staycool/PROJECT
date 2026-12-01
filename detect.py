@@ -83,8 +83,20 @@ def _env_int(name: str, default: int, lo: int = 0, hi: int = 10 ** 9) -> int:
 
 
 # Model paths
-MODEL_PATH = os.getenv("IDPS_AI_MODEL", "best_model.keras")
-SCALER_PATH = os.getenv("IDPS_AI_SCALER", "scaler.pkl")
+# Task 5: the v3 classifier replaces the broken legacy model. IDPS_AI_MODEL selects it:
+#   unset / "v3" -> advanced_ids_model_v3.h5 + scaler_v3.pkl (Pipeline arcsinh->MinMax, then
+#                   clip [0,1]); 14 classes of label_classes.json (next to the model file)
+#   "legacy"     -> best_model.keras + scaler.pkl with the old 8-entry _LABEL_MAP
+#   any other value is a model file path and keeps the legacy behaviour (as before task 5).
+# IDPS_AI_SCALER applies to the legacy behaviour only; v3 always uses scaler_v3.pkl.
+_AI_MODEL_ENV = os.getenv("IDPS_AI_MODEL", "").strip()
+AI_MODE = "v3" if _AI_MODEL_ENV.lower() in ("", "v3") else "legacy"
+if AI_MODE == "v3":
+    MODEL_PATH = "advanced_ids_model_v3.h5"
+    SCALER_PATH = "scaler_v3.pkl"
+else:
+    MODEL_PATH = "best_model.keras" if _AI_MODEL_ENV.lower() == "legacy" else _AI_MODEL_ENV
+    SCALER_PATH = os.getenv("IDPS_AI_SCALER", "scaler.pkl")
 ANOMALY_MODEL_PATH = os.getenv("IDPS_ANOMALY_MODEL", "anomaly_isolation_forest.pkl")
 
 # Layer activation thresholds (existing names preserved)
@@ -217,6 +229,23 @@ _LABEL_MAP = {
     4: "Bot", 5: "BruteForce", 6: "WebAttack", 7: "Infiltration",
 }
 
+# v3: CICIDS2017 class name (label_classes.json) -> verdict category used by
+# detect/risk_engine/policy_engine. Names kept as-is: BENIGN, Bot, DDoS, Infiltration, PortScan.
+_V3_KEEP = ("BENIGN", "Bot", "DDoS", "Infiltration", "PortScan")
+_v3_classes: List[str] = []
+
+
+def _v3_family(class_name: str) -> str:
+    if class_name in _V3_KEEP:
+        return class_name
+    if class_name.startswith("DoS "):            # GoldenEye, Hulk, Slowhttptest, slowloris
+        return "DoS"
+    if class_name.endswith("-Patator"):          # FTP-Patator, SSH-Patator
+        return "BruteForce"
+    if class_name.startswith("Web Attack"):      # Brute Force, Sql Injection, XSS
+        return _LABEL_MAP[6]
+    return "UNKNOWN"
+
 
 @dataclass
 class DetectionResult:
@@ -333,14 +362,29 @@ def _load_ai_model():
                 logger.warning(_ai_error)
                 return
 
-            model = load_model(MODEL_PATH)
-            with open(SCALER_PATH, "rb") as f:
-                scaler = pickle.load(f)
+            if AI_MODE == "v3":
+                import json
+                import joblib
+                labels_path = os.path.join(os.path.dirname(MODEL_PATH) or ".", "label_classes.json")
+                with open(labels_path, "r", encoding="utf-8") as f:
+                    classes = json.load(f)
+                model = load_model(MODEL_PATH, compile=False)
+                scaler = joblib.load(SCALER_PATH)
+                if model.output_shape[-1] != len(classes):
+                    _ai_error = (f"v3 model has {model.output_shape[-1]} outputs but "
+                                 f"{labels_path} lists {len(classes)} classes")
+                    logger.error(_ai_error)
+                    return
+                _v3_classes[:] = [str(c) for c in classes]
+            else:
+                model = load_model(MODEL_PATH)
+                with open(SCALER_PATH, "rb") as f:
+                    scaler = pickle.load(f)
 
             _ai_model = model
             _ai_scaler = scaler
             _ai_available = True
-            logger.info("AI model loaded: %s", MODEL_PATH)
+            logger.info("AI model loaded: %s (mode %s)", MODEL_PATH, AI_MODE)
 
         except Exception as exc:
             _ai_error = f"Failed to load AI model: {exc}"
@@ -389,6 +433,8 @@ def _predict_ai(features: Dict[str, float]) -> tuple[float, Optional[str]]:
         X = _model_input(_ai_scaler, feature_vector)
 
         X_scaled = _ai_scaler.transform(X)
+        if AI_MODE == "v3":
+            X_scaled = np.clip(X_scaled, 0.0, 1.0)  # values outside the training range
 
         proba = np.asarray(_ai_model.predict(X_scaled, verbose=0))[0]
         if proba.ndim == 0 or proba.size == 1:
@@ -400,7 +446,11 @@ def _predict_ai(features: Dict[str, float]) -> tuple[float, Optional[str]]:
 
         predicted_class = int(np.argmax(proba))
         probability = float(proba[predicted_class])
-        attack_type = _LABEL_MAP.get(predicted_class, "UNKNOWN")
+        if AI_MODE == "v3":
+            attack_type = (_v3_family(_v3_classes[predicted_class])
+                           if predicted_class < len(_v3_classes) else "UNKNOWN")
+        else:
+            attack_type = _LABEL_MAP.get(predicted_class, "UNKNOWN")
 
         return probability, attack_type
 
@@ -2056,6 +2106,7 @@ def ai_status() -> Dict[str, Any]:
     return {
         "ai_available": _ai_available,
         "ai_error": _ai_error,
+        "ai_mode": AI_MODE,
         "model_path": MODEL_PATH,
         "scaler_path": SCALER_PATH,
         "anomaly_available": _anomaly_available,
