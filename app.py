@@ -23,7 +23,7 @@ from enum import Enum
 from functools import wraps
 from types import SimpleNamespace
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
 # BUG FIX: this MUST run before any of this project's own modules are imported
 # below. Several of them (detect.py's DOS_PPS_FLOOR/DOS_MIN_PACKETS/etc.,
@@ -45,22 +45,28 @@ load_dotenv(DOTENV_PATH)
 import first_run  # noqa: E402  (standard library only)
 
 LOCAL_CONFIG_PATH = None
+_ENV_FROM_LOCAL: frozenset = frozenset()
 if not os.getenv("IDPS_FLASK_SECRET", "").strip():
     try:
         first_run.ensure_runtime_folders()
         LOCAL_CONFIG_PATH = first_run.ensure_local_config()
-        load_dotenv(LOCAL_CONFIG_PATH)
+        # fills only missing or EMPTY values (a .env copied from .env.example has
+        # "IDPS_FLASK_SECRET=", which load_dotenv would not override)
+        _filled = [key for key, value in dotenv_values(LOCAL_CONFIG_PATH).items()
+                   if value and not os.getenv(key, "").strip()]
+        for _key in _filled:
+            os.environ[_key] = dotenv_values(LOCAL_CONFIG_PATH)[_key]
+        _ENV_FROM_LOCAL = frozenset(_filled)
     except OSError:
         LOCAL_CONFIG_PATH = None  # read-only folder: create_app() falls back to a per-process secret
-_ENV_FROM_LOCAL = frozenset(os.environ) - _ENV_BEFORE_DOTENV if LOCAL_CONFIG_PATH else frozenset()
 
 
 def setting_source(name: str) -> str:
     """Where a setting came from: os-env, '.env at <path>' or default."""
+    if name in _ENV_FROM_LOCAL and LOCAL_CONFIG_PATH:  # filled in for an unset or empty value
+        return f"local config at {LOCAL_CONFIG_PATH}"
     if name in _ENV_BEFORE_DOTENV:
         return "os-env"
-    if name in _ENV_FROM_LOCAL and LOCAL_CONFIG_PATH:
-        return f"local config at {LOCAL_CONFIG_PATH}"
     if name in os.environ and DOTENV_PATH:
         return f".env at {DOTENV_PATH}"
     return "default"

@@ -53,3 +53,10 @@ def test_app_first_run_generates_and_reuses_the_secret():
         assert (Path(folder) / "data" / "capture_sessions").is_dir()
         again = _start_app(folder)
         assert again[1] == secret  # sessions survive a restart
+
+
+def test_empty_secret_in_a_copied_env_example_is_filled():
+    with tempfile.TemporaryDirectory(prefix="chipi_first_run_") as folder:
+        (Path(folder) / ".env").write_text("IDPS_FLASK_SECRET=\nIDPS_FIREWALL_MODE=dry_run\n", encoding="utf-8")
+        path, secret, source = _start_app(folder)
+        assert len(secret) == 64 and source.startswith("local config at")
