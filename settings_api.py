@@ -38,7 +38,10 @@ def create_settings_blueprint(require_auth: Callable, auth_store_provider: Calla
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return jsonify(error="request body must be a JSON object"), 400
-        auth_store.update_notification_preferences(user_id, payload)
+        try:
+            auth_store.update_notification_preferences(user_id, payload)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         prefs = auth_store.get_notification_preferences(user_id)
         return jsonify(preferences=prefs)
 

@@ -1205,8 +1205,13 @@ def api_notification_preferences():
     if request.method == "GET":
         return jsonify(preferences=auth_store.get_notification_preferences(user_id))
 
-    payload = json_body(request.get_json(silent=True))
-    auth_store.update_notification_preferences(user_id, payload)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="request body must be a JSON object"), 400
+    try:
+        auth_store.update_notification_preferences(user_id, payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     return jsonify(preferences=auth_store.get_notification_preferences(user_id))
 
 

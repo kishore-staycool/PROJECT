@@ -66,6 +66,20 @@ def test_settings_blueprint_works(app_module, client):
     assert client.put("/api/settings", json=[1, 2]).status_code == 400
 
 
+def test_preferences_accept_only_real_booleans(app_module, client):
+    """S10: bool("false") is True, so string/number values are refused, not coerced."""
+    email, password = _verified_user(app_module)
+    _login(client, email, password)
+    for url in ("/api/settings", "/api/preferences/notifications"):
+        assert client.put(url, json={"high_enabled": False}).status_code == 200
+        for bad in ("false", "true", 0, 1, None, [True]):
+            resp = client.put(url, json={"high_enabled": bad})
+            assert resp.status_code == 400 and "true or false" in resp.get_json()["error"]
+        assert client.get(url).get_json()["preferences"]["high_enabled"] is False
+        assert client.put(url, json=[True]).status_code == 400
+        assert client.put(url, json={"unknown": "x", "high_enabled": True}).status_code == 200
+
+
 def test_endpoint_registration_syncs_asset_inventory(app_module, client, monkeypatch):
     email, password = _verified_user(app_module)
     _login(client, email, password)

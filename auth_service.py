@@ -474,8 +474,15 @@ class AuthStore:
             return {key: bool(row[key]) for key in DEFAULT_NOTIFICATION_PREFERENCES}
 
     def update_notification_preferences(self, user_id: int, values: dict[str, bool]) -> None:
+        """Only real JSON booleans are accepted (``bool("false")`` is True); unknown keys are ignored."""
+        if not isinstance(values, dict):
+            raise ValueError("preferences must be a JSON object")
         current = self.get_notification_preferences(user_id)
-        current.update({k: bool(v) for k, v in values.items() if k in current})
+        for key, value in values.items():
+            if key in current:
+                if not isinstance(value, bool):
+                    raise ValueError(f"{key} must be true or false")
+                current[key] = value
         columns = list(DEFAULT_NOTIFICATION_PREFERENCES)
         with self._connect() as db:
             db.execute(
