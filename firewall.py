@@ -393,6 +393,13 @@ class FirewallManager:
         sweep_interval: float = 1.0,
     ):
         self.mode = _normalise_mode(mode if mode is not None else os.getenv("IDPS_FIREWALL_MODE"))
+        # Where the mode came from; app.py refines "os-env" into "os-env" vs ".env at <path>".
+        if mode is not None:
+            self.mode_source = "explicit"
+        elif os.getenv("IDPS_FIREWALL_MODE"):
+            self.mode_source = "os-env"
+        else:
+            self.mode_source = "default"
         self.db_path = db_path if db_path is not None else os.getenv("IDPS_FIREWALL_DB", "data/firewall.db")
         self.max_rules = max_rules if max_rules is not None else _env_int("IDPS_FIREWALL_MAX_RULES", 100)
         if allowlist is None:
@@ -455,7 +462,12 @@ class FirewallManager:
             self._worker = threading.Thread(target=self._run, name="firewall-worker", daemon=True)
             self._worker.start()
             self._started = True
-        logger.info("Firewall manager started: mode=%s elevated=%s cap=%d", self.mode, self._elevated, self.max_rules)
+            with self._lock:
+                active = len(self._active)
+        logger.info(
+            "Firewall mode=%s (source: %s), elevated=%s, allowlist=%d entries, active_blocks=%d",
+            self.mode, self.mode_source, self._elevated, len(self.allowlist), active,
+        )
 
     def _ensure_started(self) -> None:
         if not self._started:
@@ -482,6 +494,9 @@ class FirewallManager:
     def add_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
         """``callback(record_dict)`` on every asynchronous status change."""
         self._listeners.append(callback)
+
+    def set_mode_source(self, source: str) -> None:
+        self.mode_source = str(source)
 
     def set_protected_ip_provider(self, provider: Callable[[], Iterable[str]]) -> None:
         self._protected_ips_fn = provider
@@ -582,6 +597,10 @@ class FirewallManager:
         expires = now + duration
         with self._lock:
             record = self._active.get(ip)
+            if record is not None and self.mode == MODE_ENFORCE and record.mode != MODE_ENFORCE:
+                # A record made in another mode (e.g. DRY_RUN before switching to
+                # enforce) is never reused: apply the real block to the same record.
+                return self._upgrade_locked(record, now, expires, duration, reason, incident_id, attack_type)
             if record is not None:
                 if expires > record.expires_at:
                     record.expires_at = expires
@@ -615,6 +634,34 @@ class FirewallManager:
                     return self._remember(self._result(record, new=True), now)
             self._active[ip] = record
             return self._result(record, new=True)
+
+    def _upgrade_locked(self, record, now, expires, duration, reason, incident_id, attack_type) -> BlockResult:
+        """Turn an active record from another mode into a real (enforce) block."""
+        previous = record.mode
+        record.mode = MODE_ENFORCE
+        record.expires_at = max(record.expires_at, expires)
+        record.duration_seconds = max(record.duration_seconds, duration)
+        record.updated_at = now
+        if reason:
+            record.reason = str(reason)[:300]
+        record.incident_id = incident_id or record.incident_id
+        record.attack_type = attack_type or record.attack_type
+        if not self.elevated:
+            record.status, record.detail = FirewallStatus.FAILED, NOT_ADMIN_REASON
+            self._finish(record)
+            self.last_error = NOT_ADMIN_REASON
+            return self._remember(self._result(record, new=True), now)
+        record.status = FirewallStatus.PENDING
+        record.detail = f"upgraded from {previous} record: queued"
+        try:
+            self._queue.put_nowait(("block", record.ip))
+        except queue.Full:
+            record.status, record.detail = FirewallStatus.FAILED, "firewall worker queue full"
+            self._finish(record)
+            return self._remember(self._result(record, new=True), now)
+        self._dirty[record.block_id] = record
+        logger.info("Upgrading %s block for %s to a real firewall rule", previous, record.ip)
+        return self._result(record, new=True)
 
     def unblock_ip(self, ip: str) -> BlockResult:
         canonical = canonical_ip(ip)
@@ -672,6 +719,7 @@ class FirewallManager:
             active = len(self._active)
         return {
             "mode": self.mode,
+            "mode_source": self.mode_source,
             "elevated": self.elevated,
             "active_rules": active,
             "cap": self.max_rules,
@@ -981,6 +1029,27 @@ class FirewallManager:
                     record.status = FirewallStatus.EXPIRED  # duplicate row for the same IP
                     record.detail = "duplicate record superseded"
                     self._dirty[record.block_id] = record
+                    continue
+                if (status is FirewallStatus.DRY_RUN and self.mode == MODE_ENFORCE
+                        and record.mode != MODE_ENFORCE):
+                    # Switched to enforce: a dry-run block still in its window is
+                    # applied for real (the worker re-checks protection and
+                    # elevation); an expired one is closed.
+                    if record.expires_at <= self._clock():
+                        record.status = FirewallStatus.EXPIRED
+                        record.detail = "dry-run block closed on switch to enforce"
+                        self._dirty[record.block_id] = record
+                        if len(self._history) < HISTORY_LIMIT:
+                            self._history.append(record)
+                        continue
+                    record.mode = MODE_ENFORCE
+                    record.status = FirewallStatus.PENDING
+                    record.detail = "dry-run block re-applied in enforce mode: queued"
+                    self._dirty[record.block_id] = record
+                    self._active[record.ip] = record
+                    restored += 1
+                    with contextlib.suppress(queue.Full):
+                        self._queue.put_nowait(("block", record.ip))
                     continue
                 if status in _ACTIVE_STATES and record.ip not in self._active:
                     if status is FirewallStatus.PENDING:

@@ -33,7 +33,30 @@ from dotenv import find_dotenv, load_dotenv
 # modules no matter what the file said or how many times the process was
 # restarted. Moving this call to the top, before any project import, is the
 # only way .env actually reaches them.
-load_dotenv(find_dotenv(usecwd=True))
+_ENV_BEFORE_DOTENV = frozenset(os.environ)
+DOTENV_PATH = find_dotenv(usecwd=True) or None
+load_dotenv(DOTENV_PATH)
+
+
+def setting_source(name: str) -> str:
+    """Where a setting came from: os-env, '.env at <path>' or default."""
+    if name in _ENV_BEFORE_DOTENV:
+        return "os-env"
+    if name in os.environ and DOTENV_PATH:
+        return f".env at {DOTENV_PATH}"
+    return "default"
+
+
+def unloaded_dotenv_files() -> list[str]:
+    """.env files in the working directory or next to the app that were NOT loaded."""
+    app_dir = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+    loaded = os.path.normcase(os.path.abspath(DOTENV_PATH)) if DOTENV_PATH else None
+    found = []
+    for folder in dict.fromkeys((os.getcwd(), app_dir)):
+        candidate = os.path.join(folder, ".env")
+        if os.path.isfile(candidate) and os.path.normcase(os.path.abspath(candidate)) != loaded:
+            found.append(candidate)
+    return found
 
 from flask import Flask, g, jsonify, render_template, request, session
 
@@ -2283,11 +2306,19 @@ def on_firewall_change(record: dict) -> None:
 
 
 firewall_manager.set_protected_ip_provider(ids_app.endpoint_registry.active_protected_ips)
+if firewall_manager.mode_source == "os-env":
+    firewall_manager.set_mode_source(setting_source("IDPS_FIREWALL_MODE"))
 firewall_manager.add_listener(on_firewall_change)
 
 
 def start_background_services():
     """Incident lifecycle timer + firewall worker (reconciles persisted blocks)."""
+    for path in unloaded_dotenv_files():
+        logger.warning(
+            "A .env file exists at %s but was not loaded (CHIPI was started from %s; loaded: %s). "
+            "Settings such as IDPS_FIREWALL_MODE from that file are NOT in effect.",
+            path, os.getcwd(), DOTENV_PATH or "none",
+        )
     incident_manager.start_lifecycle()
     firewall_manager.start()
 
