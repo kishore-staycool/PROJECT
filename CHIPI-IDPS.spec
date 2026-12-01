@@ -48,7 +48,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,  # task 4: UPX-packed exes are a common antivirus false-positive trigger
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -57,13 +57,14 @@ exe = EXE(
     entitlements_file=None,
     uac_admin=True,
     icon=['chipi.ico'],
+    version='version_info.txt',  # task 4: real Windows file metadata
 )
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='CHIPI-IDPS',
 )

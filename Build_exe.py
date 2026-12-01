@@ -47,6 +47,15 @@ def main():
     sep = os.pathsep
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
            "--console", "--uac-admin", "--name", NAME]
+    # Task 4 / Problem 8 (fewer SmartScreen/AV false positives, not a guarantee):
+    # never UPX-pack (PyInstaller uses UPX automatically when it is on PATH, and
+    # UPX-packed binaries are a common AV trigger), and embed real Windows
+    # version metadata. No other packer or obfuscator is used.
+    cmd += ["--noupx"]
+    if os.path.isfile("version_info.txt"):
+        cmd += ["--version-file", "version_info.txt"]
+    else:
+        print("WARNING: version_info.txt not found -> exe built without version metadata")
 
     data_dirs = []                                   # (absolute dir, relative name)
     for d in ("templates", "static"):
