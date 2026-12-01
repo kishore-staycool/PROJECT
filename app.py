@@ -39,11 +39,28 @@ _ENV_BEFORE_DOTENV = frozenset(os.environ)
 DOTENV_PATH = find_dotenv(usecwd=True) or None
 load_dotenv(DOTENV_PATH)
 
+# Task 4 / Problem 7: the exe ships no .env. Without a configured secret, a
+# local config with a fresh random IDPS_FLASK_SECRET is created once (next to
+# the exe) and loaded; it never overrides anything already set.
+import first_run  # noqa: E402  (standard library only)
+
+LOCAL_CONFIG_PATH = None
+if not os.getenv("IDPS_FLASK_SECRET", "").strip():
+    try:
+        first_run.ensure_runtime_folders()
+        LOCAL_CONFIG_PATH = first_run.ensure_local_config()
+        load_dotenv(LOCAL_CONFIG_PATH)
+    except OSError:
+        LOCAL_CONFIG_PATH = None  # read-only folder: create_app() falls back to a per-process secret
+_ENV_FROM_LOCAL = frozenset(os.environ) - _ENV_BEFORE_DOTENV if LOCAL_CONFIG_PATH else frozenset()
+
 
 def setting_source(name: str) -> str:
     """Where a setting came from: os-env, '.env at <path>' or default."""
     if name in _ENV_BEFORE_DOTENV:
         return "os-env"
+    if name in _ENV_FROM_LOCAL and LOCAL_CONFIG_PATH:
+        return f"local config at {LOCAL_CONFIG_PATH}"
     if name in os.environ and DOTENV_PATH:
         return f".env at {DOTENV_PATH}"
     return "default"

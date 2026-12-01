@@ -16,3 +16,6 @@ dataset/
 benign_runtime_flows.csv
 tests/.tmp/
 _ecc_tmp/
+
+# generated on first run (random session secret)
+chipi_local.env
