@@ -1169,6 +1169,14 @@ def _api_firewall_block():
             blocked_at=result.blocked_at, block_permanent=result.permanent,
             block_reason=f"Manual block: {reason}",
         )
+    if result.applied and result.new:
+        own_ips = current_user_protected_ips()
+        record_firewall_marker(
+            "block", ip=ip, attack_type=incident.get("attack_type") if incident else "Manual",
+            permanent=result.permanent, duration_seconds=None if permanent else minutes * 60,
+            reason=f"Manual block: {reason}",
+            protected_ip=(incident or {}).get("protected_ip") or (own_ips[0] if own_ips else None),
+        )
     AIIDPSApplication.publish_event(
         "firewall.manual_block", source_ip=ip, status=result.status.value, detail=result.detail,
         minutes=None if permanent else minutes, permanent=permanent, owner_user_id=user_id,
