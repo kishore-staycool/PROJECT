@@ -1,0 +1,80 @@
+CHIPI AI classifier v2 - CICIDS2017, 14 classes (label_classes.json), stratified 80/20 split, random_state=42
+Saved artifacts = RUN 'log' (higher accuracy): advanced_ids_model_v2.h5 + scaler_v2.pkl
+scaler_v2.pkl is a sklearn Pipeline [arcsinh -> MinMaxScaler fit on train]; pass raw 20-feature rows (feature_names.json order) to .transform(), then clip to [0,1].
+Both runs are below the 90% accuracy target. Class weights = sklearn 'balanced'; Heartbleed (11 rows) excluded.
+
+======================================================================
+RUN 'base': preprocessing = MinMaxScaler fit on train; test values clipped to [0,1]
+split seed 42 | train rows 2262292 (of which 226230 used as validation) | test rows 565573 | epochs run 30 | training time 161.8s
+
+TABLE 5.1 - overall (untouched stratified 20% test set, 565573 rows)
+Accuracy                 70.07%
+Precision (weighted)     92.98%
+Recall (weighted)        70.07%
+F1-Score (weighted)      77.78%
+F1-Score (macro)         32.65%
+False Positive Rate      35.62%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               99.67%    64.38%    78.23%    454264
+DoS Hulk                             68.08%    88.00%    76.77%     46025
+DoS Slowhttptest                     18.03%    98.45%    30.48%      1100
+DDoS                                 72.22%    97.78%    83.08%     25605
+PortScan                             69.86%    99.72%    82.16%     31761
+FTP/SSH-Patator                       6.33%    80.45%    11.73%      2767
+Web Attack - Brute Force              2.53%    15.61%     4.35%       301
+
+All 14 classes
+BENIGN                               99.67%    64.38%    78.23%    454264
+Bot                                   3.38%    67.52%     6.43%       391
+DDoS                                 72.22%    97.78%    83.08%     25605
+DoS GoldenEye                        22.69%    91.84%    36.39%      2059
+DoS Hulk                             68.08%    88.00%    76.77%     46025
+DoS Slowhttptest                     18.03%    98.45%    30.48%      1100
+DoS slowloris                        18.89%    85.07%    30.91%      1159
+FTP-Patator                           8.55%    99.31%    15.74%      1587
+Infiltration                          0.05%    85.71%     0.11%         7
+PortScan                             69.86%    99.72%    82.16%     31761
+SSH-Patator                           3.85%    54.66%     7.20%      1180
+Web Attack - Brute Force              2.53%    15.61%     4.35%       301
+Web Attack - Sql Injection            0.00%    50.00%     0.01%         4
+Web Attack - XSS                      2.72%    84.62%     5.27%       130
+
+======================================================================
+RUN 'log': preprocessing = arcsinh (signed log) + MinMaxScaler fit on train; test values clipped to [0,1]
+split seed 42 | train rows 2262292 (of which 226230 used as validation) | test rows 565573 | epochs run 35 | training time 440.9s
+
+TABLE 5.1 - overall (untouched stratified 20% test set, 565573 rows)
+Accuracy                 82.67%
+Precision (weighted)     96.72%
+Recall (weighted)        82.67%
+F1-Score (weighted)      88.27%
+F1-Score (macro)         43.28%
+False Positive Rate      21.35%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               99.96%    78.65%    88.03%    454264
+DoS Hulk                             76.51%    99.34%    86.44%     46025
+DoS Slowhttptest                     19.75%    95.18%    32.71%      1100
+DDoS                                 93.42%    99.86%    96.53%     25605
+PortScan                             99.00%    99.53%    99.27%     31761
+FTP/SSH-Patator                      14.18%    99.53%    24.82%      2767
+Web Attack - Brute Force              0.46%    10.96%     0.88%       301
+
+All 14 classes
+BENIGN                               99.96%    78.65%    88.03%    454264
+Bot                                   1.89%   100.00%     3.71%       391
+DDoS                                 93.42%    99.86%    96.53%     25605
+DoS GoldenEye                        27.93%    93.39%    43.00%      2059
+DoS Hulk                             76.51%    99.34%    86.44%     46025
+DoS Slowhttptest                     19.75%    95.18%    32.71%      1100
+DoS slowloris                        57.96%    94.22%    71.77%      1159
+FTP-Patator                          48.63%    99.56%    65.34%      1587
+Infiltration                          0.09%    85.71%     0.18%         7
+PortScan                             99.00%    99.53%    99.27%     31761
+SSH-Patator                           7.22%    98.98%    13.46%      1180
+Web Attack - Brute Force              0.46%    10.96%     0.88%       301
+Web Attack - Sql Injection            0.01%    50.00%     0.03%         4
+Web Attack - XSS                      2.31%    98.46%     4.52%       130

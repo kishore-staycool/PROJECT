@@ -1,0 +1,153 @@
+Model: advanced_ids_model.h5 | scaler: scaler.pkl | seed: 42 | dedup: True | rows after cleaning: 1986970 | hold-out: 397392
+
+TABLE 5.1 - overall (stratified 20% hold-out, 397392 rows)
+Accuracy                 28.72%
+Precision (weighted)     88.74%
+Recall (weighted)        28.72%
+F1-Score (weighted)      35.84%
+F1-Score (macro)         21.08%
+False Positive Rate      79.47%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               97.02%    20.53%    33.88%    331732
+DoS Hulk                             16.10%    82.19%    26.93%     33508
+DoS Slowhttptest                     52.06%    66.73%    58.49%      1043
+DDoS                                 91.93%    64.12%    75.55%     25538
+PortScan                              0.53%    96.66%     1.06%       329
+FTP/SSH-Patator                       3.72%    27.28%     6.54%      1481
+Web Attack - Brute Force              0.00%     0.00%     0.00%       288
+
+All 14 classes (for reference)
+BENIGN                               97.02%    20.53%    33.88%    331732
+Bot                                   0.08%    15.05%     0.16%       279
+DDoS                                 91.93%    64.12%    75.55%     25538
+DoS GoldenEye                        45.97%    22.17%    29.91%      2057
+DoS Hulk                             16.10%    82.19%    26.93%     33508
+DoS Slowhttptest                     52.06%    66.73%    58.49%      1043
+DoS slowloris                         7.82%    22.89%    11.66%       996
+FTP-Patator                           0.54%     6.46%     0.99%       851
+Infiltration                          0.04%    57.14%     0.08%         7
+PortScan                              0.53%    96.66%     1.06%       329
+SSH-Patator                          58.53%    54.44%    56.41%       630
+Web Attack - Brute Force              0.00%     0.00%     0.00%       288
+Web Attack - Sql Injection            0.00%     0.00%     0.00%         4
+Web Attack - XSS                      0.00%     0.00%     0.00%       130
+
+================ DIAGNOSTIC COMPARISON RUNS (same split, seed 42, dedup) ================
+
+---- h5_bak
+Model: advanced_ids_model.h5 | scaler: scaler.pkl.corrupted.bak | seed: 42 | dedup: True | rows after cleaning: 1986970 | hold-out: 397392
+
+TABLE 5.1 - overall (stratified 20% hold-out, 397392 rows)
+Accuracy                 75.20%
+Precision (weighted)     96.60%
+Recall (weighted)        75.20%
+F1-Score (weighted)      83.58%
+F1-Score (macro)         32.77%
+False Positive Rate      28.25%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               99.53%    71.75%    83.39%    331732
+DoS Hulk                             95.30%    90.86%    93.03%     33508
+DoS Slowhttptest                     21.29%    91.47%    34.53%      1043
+DDoS                                 80.11%    95.99%    87.33%     25538
+PortScan                             12.09%    90.88%    21.33%       329
+FTP/SSH-Patator                      13.11%    97.37%    23.10%      1481
+Web Attack - Brute Force              0.55%     4.51%     0.98%       288
+
+All 14 classes (for reference)
+BENIGN                               99.53%    71.75%    83.39%    331732
+Bot                                   0.69%    91.40%     1.37%       279
+DDoS                                 80.11%    95.99%    87.33%     25538
+DoS GoldenEye                        30.25%    93.00%    45.65%      2057
+DoS Hulk                             95.30%    90.86%    93.03%     33508
+DoS Slowhttptest                     21.29%    91.47%    34.53%      1043
+DoS slowloris                        14.46%    85.34%    24.73%       996
+FTP-Patator                           9.52%    99.06%    17.37%       851
+Infiltration                          0.15%    71.43%     0.30%         7
+PortScan                             12.09%    90.88%    21.33%       329
+SSH-Patator                          27.63%    94.13%    42.72%       630
+Web Attack - Brute Force              0.55%     4.51%     0.98%       288
+Web Attack - Sql Injection            0.01%    50.00%     0.02%         4
+Web Attack - XSS                      3.11%    95.38%     6.02%       130
+
+---- keras_cur
+Model: best_model.keras | scaler: scaler.pkl | seed: 42 | dedup: True | rows after cleaning: 1986970 | hold-out: 397392
+
+TABLE 5.1 - overall (stratified 20% hold-out, 397392 rows)
+Accuracy                 55.15%
+Precision (weighted)     91.30%
+Recall (weighted)        55.15%
+F1-Score (weighted)      65.01%
+F1-Score (macro)         20.77%
+False Positive Rate      50.30%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               99.24%    49.70%    66.23%    331732
+DoS Hulk                             76.98%    82.91%    79.84%     33508
+DoS Slowhttptest                      6.87%    86.10%    12.73%      1043
+DDoS                                 28.02%    84.99%    42.14%     25538
+PortScan                              0.00%     0.00%     0.00%       329
+FTP/SSH-Patator                      14.59%    97.43%    25.38%      1481
+Web Attack - Brute Force              0.00%     0.00%     0.00%       288
+
+All 14 classes (for reference)
+BENIGN                               99.24%    49.70%    66.23%    331732
+Bot                                   0.83%    87.81%     1.64%       279
+DDoS                                 28.02%    84.99%    42.14%     25538
+DoS GoldenEye                        15.59%    77.05%    25.94%      2057
+DoS Hulk                             76.98%    82.91%    79.84%     33508
+DoS Slowhttptest                      6.87%    86.10%    12.73%      1043
+DoS slowloris                         3.18%    51.71%     5.99%       996
+FTP-Patator                          13.51%    99.06%    23.78%       851
+Infiltration                          0.05%    57.14%     0.10%         7
+PortScan                              0.00%     0.00%     0.00%       329
+SSH-Patator                          16.27%    94.29%    27.74%       630
+Web Attack - Brute Force              0.00%     0.00%     0.00%       288
+Web Attack - Sql Injection            0.00%     0.00%     0.00%         4
+Web Attack - XSS                      2.39%    93.85%     4.67%       130
+
+---- keras_bak
+Model: best_model.keras | scaler: scaler.pkl.corrupted.bak | seed: 42 | dedup: True | rows after cleaning: 1986970 | hold-out: 397392
+
+TABLE 5.1 - overall (stratified 20% hold-out, 397392 rows)
+Accuracy                 54.06%
+Precision (weighted)     90.69%
+Recall (weighted)        54.06%
+F1-Score (weighted)      63.69%
+F1-Score (macro)         21.13%
+False Positive Rate      51.53%
+
+TABLE 5.2 - class-wise
+Class                             Precision    Recall        F1   Support
+BENIGN                               99.25%    48.47%    65.14%    331732
+DoS Hulk                             70.69%    83.11%    76.40%     33508
+DoS Slowhttptest                      5.63%    86.00%    10.56%      1043
+DDoS                                 26.72%    82.28%    40.34%     25538
+PortScan                              0.00%     0.00%     0.00%       329
+FTP/SSH-Patator                      20.05%    97.43%    33.26%      1481
+Web Attack - Brute Force              0.00%     0.00%     0.00%       288
+
+All 14 classes (for reference)
+BENIGN                               99.25%    48.47%    65.14%    331732
+Bot                                   0.84%    84.59%     1.67%       279
+DDoS                                 26.72%    82.28%    40.34%     25538
+DoS GoldenEye                        11.76%    94.56%    20.91%      2057
+DoS Hulk                             70.69%    83.11%    76.40%     33508
+DoS Slowhttptest                      5.63%    86.00%    10.56%      1043
+DoS slowloris                         2.75%    51.10%     5.21%       996
+FTP-Patator                          16.88%    99.06%    28.85%       851
+Infiltration                          0.06%    71.43%     0.13%         7
+PortScan                              0.00%     0.00%     0.00%       329
+SSH-Patator                          26.95%    94.29%    41.92%       630
+Web Attack - Brute Force              0.00%     0.00%     0.00%       288
+Web Attack - Sql Injection            0.00%     0.00%     0.00%         4
+Web Attack - XSS                      2.43%    93.85%     4.74%       130
+
+NOTES
+- scaler.pkl.corrupted.bak = scaler saved with the models on 2026-09-16 (current scaler.pkl rebuilt 2026-11-27 by rebuild_scaler.py on raw data).
+- best_model.keras has 15 outputs; evaluated assuming alphabetical CICIDS2017 order with Heartbleed at index 8 (--heartbleed15). This mapping is an assumption.
+- Hold-out 397,392 vs training log 397,381: training also applied an impossible-value filter (55 rows) not reproducible without the training code.
